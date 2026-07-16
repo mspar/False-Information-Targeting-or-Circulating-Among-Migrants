@@ -1,0 +1,63 @@
+---
+title: "SysRev"
+format: html
+editor: source
+---
+
+```{r}
+library(tidyverse)
+library(synthesisr)
+
+
+
+# nur titelsuche
+init_exp_title <- read_csv(here::here("init_export.csv"))
+#177 incl. duplicates
+#~158 nach dedup
+
+# titel + abstract
+init_exp_abstract <- read_csv(here::here("init_export_abstract.csv"))
+#4643 incl. duplicates
+#~4293 nach dedup
+
+## Web of Science (mit TS=)
+# TS=(migrant* OR refugee* OR "asylum seeker" OR “Asylum seeker” OR immigrant* OR  "forced displacement" OR "forcibly displaced" OR "displaced person" OR "displaced persons"  OR "internally displaced" OR Geflüchtete* OR Flüchtling* OR  Asylsuchend* OR Migrant*) AND 
+# TS=(misinform* OR disinform* OR "fake news" OR "false information" OR  "false news" OR "information disorder" OR rumor* OR rumour* OR Falschinform* OR Desinform* OR propagand*)
+init_exp_WOS <- readxl::read_xls(here::here("init_export_WoS.xls"))
+#377 incl. duplicates
+#~376 nach dedup
+```
+
+# Dedup -- wv bleibt?
+
+```{r}
+
+#titel
+init_exp_title_dedup <- find_duplicates(init_exp_title$Title,
+                                           method = "string_osa",
+                                           rm_punctuation = T,
+                                           to_lower = T)
+init_exp_title_dedup <- extract_unique_references(init_exp_title, matches = init_exp_title_dedup)
+
+
+# titel abstract
+init_exp_abstract_dedup <- find_duplicates(init_exp_abstract$Title,
+                                           method = "string_osa",
+                                           rm_punctuation = T,
+                                           to_lower = T)
+init_exp_abstract_dedup <- extract_unique_references(init_exp_abstract, matches = init_exp_abstract_dedup)
+
+#WoS
+init_exp_WOS_dedup <- find_duplicates(init_exp_WOS$`Article Title`,
+                                           method = "string_osa",
+                                           rm_punctuation = T,
+                                           to_lower = T)
+init_exp_WOS_dedup <- extract_unique_references(init_exp_WOS, matches = init_exp_WOS_dedup)
+```
+
+## Screening Headline export
+
+```{r}
+init_exp_title |> View()
+```
+
