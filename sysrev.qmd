@@ -8,56 +8,90 @@ editor: source
 library(tidyverse)
 library(synthesisr)
 
+# Web of Science (mehrere Exporte, altes .xls-Format wie init_export_WoS.xls)
+papers_wos_files <- list.files(here::here("papers"), pattern = "^savedrecs.*\\.xls$", full.names = TRUE)
+papers_wos <- purrr::map_dfr(papers_wos_files, readxl::read_xls)
 
+# APA PsycInfo / PsycArticles Exporte
+papers_apa_files <- list.files(here::here("papers"), pattern = "^(5e04d498|c57cb5af).*\\.csv$", full.names = TRUE)
+papers_apa <- purrr::map_dfr(papers_apa_files, read_csv)
 
-# nur titelsuche
-init_exp_title <- read_csv(here::here("init_export.csv"))
-#177 incl. duplicates
-#~158 nach dedup
+# TecFinder Exporte
+papers_tecfinder_files <- list.files(here::here("papers"), pattern = "^TecFinder.*\\.csv$", full.names = TRUE)
+papers_tecfinder <- purrr::map_dfr(papers_tecfinder_files, read_csv, col_types = cols(Dokumentnummer = col_character()))
 
-# titel + abstract
-init_exp_abstract <- read_csv(here::here("init_export_abstract.csv"))
-#4643 incl. duplicates
-#~4293 nach dedup
+# OpenAlex/Scopus-artige works-csv Exporte
+papers_works_files <- list.files(here::here("papers"), pattern = "^works-csv.*\\.csv$", full.names = TRUE)
+papers_works <- purrr::map_dfr(papers_works_files, read_csv)
 
-## Web of Science (mit TS=)
-# TS=(migrant* OR refugee* OR "asylum seeker" OR “Asylum seeker” OR immigrant* OR  "forced displacement" OR "forcibly displaced" OR "displaced person" OR "displaced persons"  OR "internally displaced" OR Geflüchtete* OR Flüchtling* OR  Asylsuchend* OR Migrant*) AND 
-# TS=(misinform* OR disinform* OR "fake news" OR "false information" OR  "false news" OR "information disorder" OR rumor* OR rumour* OR Falschinform* OR Desinform* OR propagand*)
-init_exp_WOS <- readxl::read_xls(here::here("init_export_WoS.xls"))
-#377 incl. duplicates
-#~376 nach dedup
+# LIVIVO Export (RIS-Format)
+# Ein Datensatz hat fälschlicherweise zwei TY-Tags hintereinander (TY - BOOK, TY - THES)
+# ohne dazwischenliegendes ER, wodurch synthesisr die Tag-Zählung durcheinanderbringt.
+# Die redundante Zeile wird vor dem Parsen entfernt, ohne die Rohdatei zu verändern.
+
+papers_livivo_lines <- readLines(here::here("papers", "LIVIVO.ris"))
+
+is_duplicate_ty <- startsWith(papers_livivo_lines, "TY  - ") &
+  startsWith(dplyr::lead(papers_livivo_lines, default = ""), "TY  - ")
+
+papers_livivo_lines <- papers_livivo_lines[!is_duplicate_ty]
+
+papers_livivo_tmp <- tempfile(fileext = ".ris")
+
+writeLines(papers_livivo_lines, papers_livivo_tmp)
+
+papers_livivo <- synthesisr::read_refs(papers_livivo_tmp)
 ```
 
-# Dedup -- wv bleibt?
+## Zusammenführen der Exporte
 
 ```{r}
+# Bringt jeden Export auf ein einheitliches Schema: title, authors, abstract, doi.
+# Fehlt eine Spalte im Quellexport (z. B. Abstract/DOI bei TecFinder), wird NA eingesetzt.
+flatten_col <- function(x) {
+  if (is.list(x)) purrr::map_chr(x, ~ paste(unlist(.x), collapse = "; ")) else as.character(x)
+}
 
-#titel
-init_exp_title_dedup <- find_duplicates(init_exp_title$Title,
-                                           method = "string_osa",
-                                           rm_punctuation = T,
-                                           to_lower = T)
-init_exp_title_dedup <- extract_unique_references(init_exp_title, matches = init_exp_title_dedup)
+standardize_export <- function(df, source, title_col, author_col, abstract_col = NULL, doi_col = NULL) {
+  tibble(
+    source = source,
+    title = flatten_col(df[[title_col]]),
+    authors = flatten_col(df[[author_col]]),
+    abstract = if (!is.null(abstract_col)) flatten_col(df[[abstract_col]]) else NA_character_,
+    doi = if (!is.null(doi_col)) flatten_col(df[[doi_col]]) else NA_character_
+  )
+}
 
+papers_combined <- bind_rows(
+  standardize_export(papers_wos, "wos", "Article Title", "Authors", "Abstract", "DOI"),
+  standardize_export(papers_apa, "apa", "title", "contributors", "abstract", "doi"),
+  standardize_export(papers_tecfinder, "tecfinder", "Titel", "Autor"),
+  standardize_export(papers_works, "works", "Title", "Author", "Abstract", "DOI"),
+  standardize_export(papers_livivo, "livivo", "title", "author", "N2")
+)
 
-# titel abstract
-init_exp_abstract_dedup <- find_duplicates(init_exp_abstract$Title,
-                                           method = "string_osa",
-                                           rm_punctuation = T,
-                                           to_lower = T)
-init_exp_abstract_dedup <- extract_unique_references(init_exp_abstract, matches = init_exp_abstract_dedup)
-
-#WoS
-init_exp_WOS_dedup <- find_duplicates(init_exp_WOS$`Article Title`,
-                                           method = "string_osa",
-                                           rm_punctuation = T,
-                                           to_lower = T)
-init_exp_WOS_dedup <- extract_unique_references(init_exp_WOS, matches = init_exp_WOS_dedup)
+# Dedup über alle Exporte
+papers_combined_dedup <- find_duplicates(papers_combined$title,
+                                          method = "string_osa",
+                                          rm_punctuation = T,
+                                          to_lower = T)
+papers_combined_dedup <- extract_unique_references(papers_combined, matches = papers_combined_dedup)
 ```
 
-## Screening Headline export
+## Sprachfilter (nur Englisch/Deutsch)
 
 ```{r}
-init_exp_title |> View()
+library(cld2)
+
+# Spracherkennung anhand von Titel + Abstract (robuster als nur Titel allein)
+papers_combined_dedup <- papers_combined_dedup |>
+  mutate(
+    detect_text = paste(title, abstract) |> str_squish(),
+    detected_lang = cld2::detect_language(detect_text)
+  )
+
+papers_combined_dedup_en_de <- papers_combined_dedup |>
+  filter(detected_lang %in% c("en", "de"))
 ```
+
 
