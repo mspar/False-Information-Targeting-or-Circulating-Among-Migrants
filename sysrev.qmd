@@ -2,96 +2,952 @@
 title: "SysRev"
 format: html
 editor: source
+editor_options: 
+  chunk_output_type: console
 ---
+
+## Hilfsfunktionen (Einlesen, Standardisieren, Dedup)
 
 ```{r}
 library(tidyverse)
 library(synthesisr)
 
-# Web of Science (mehrere Exporte, altes .xls-Format wie init_export_WoS.xls)
-papers_wos_files <- list.files(here::here("papers"), pattern = "^savedrecs.*\\.xls$", full.names = TRUE)
-papers_wos <- purrr::map_dfr(papers_wos_files, readxl::read_xls)
+# Alle Hilfsfunktionen unten verwenden bewusst for-Schleifen statt map-artiger
+# Funktionen (purrr::map_*, sapply/lapply/vapply).
 
-# APA PsycInfo / PsycArticles Exporte
-papers_apa_files <- list.files(here::here("papers"), pattern = "^(5e04d498|c57cb5af).*\\.csv$", full.names = TRUE)
-papers_apa <- purrr::map_dfr(papers_apa_files, read_csv)
-
-# TecFinder Exporte
-papers_tecfinder_files <- list.files(here::here("papers"), pattern = "^TecFinder.*\\.csv$", full.names = TRUE)
-papers_tecfinder <- purrr::map_dfr(papers_tecfinder_files, read_csv, col_types = cols(Dokumentnummer = col_character()))
-
-# OpenAlex/Scopus-artige works-csv Exporte
-papers_works_files <- list.files(here::here("papers"), pattern = "^works-csv.*\\.csv$", full.names = TRUE)
-papers_works <- purrr::map_dfr(papers_works_files, read_csv)
-
-# LIVIVO Export (RIS-Format)
-# Ein Datensatz hat fälschlicherweise zwei TY-Tags hintereinander (TY - BOOK, TY - THES)
-# ohne dazwischenliegendes ER, wodurch synthesisr die Tag-Zählung durcheinanderbringt.
-# Die redundante Zeile wird vor dem Parsen entfernt, ohne die Rohdatei zu verändern.
-
-papers_livivo_lines <- readLines(here::here("papers", "LIVIVO.ris"))
-
-is_duplicate_ty <- startsWith(papers_livivo_lines, "TY  - ") &
-  startsWith(dplyr::lead(papers_livivo_lines, default = ""), "TY  - ")
-
-papers_livivo_lines <- papers_livivo_lines[!is_duplicate_ty]
-
-papers_livivo_tmp <- tempfile(fileext = ".ris")
-
-writeLines(papers_livivo_lines, papers_livivo_tmp)
-
-papers_livivo <- synthesisr::read_refs(papers_livivo_tmp)
-```
-
-## Zusammenführen der Exporte
-
-```{r}
-# Bringt jeden Export auf ein einheitliches Schema: title, authors, abstract, doi.
-# Fehlt eine Spalte im Quellexport (z. B. Abstract/DOI bei TecFinder), wird NA eingesetzt.
+# Wandelt Listen-Spalten (z.B. bei RIS-Feldern mit Mehrfachwerten wie AU/KW) in
+# einfache Zeichenketten um, mit ";" getrennt.
 flatten_col <- function(x) {
-  if (is.list(x)) purrr::map_chr(x, ~ paste(unlist(.x), collapse = "; ")) else as.character(x)
+  if (!is.list(x)) return(as.character(x))
+  out <- character(length(x))
+  for (i in seq_along(x)) {
+    out[i] <- paste(unlist(x[[i]]), collapse = "; ")
+  }
+  out
 }
 
-standardize_export <- function(df, source, title_col, author_col, abstract_col = NULL, doi_col = NULL) {
+# Wandelt alle Listen-Spalten eines Data Frames in Zeichenketten um. Noetig, bevor
+# mehrere RIS-Dateien zusammengefuehrt werden: ob ein Feld (z.B. "language") als
+# Liste oder einfacher Vektor eingelesen wird, haengt davon ab, ob es in der
+# jeweiligen Datei bei irgendeinem Datensatz mehrfach vorkommt - das kann zwischen
+# Dateien unterschiedlich sein und bind_rows() sonst zum Absturz bringen.
+flatten_list_columns <- function(df) {
+  for (col in names(df)) {
+    if (is.list(df[[col]])) {
+      df[[col]] <- flatten_col(df[[col]])
+    }
+  }
+  df
+}
+
+# Repariert RIS-Dateien, bei denen ein Datensatz zwei TY-Tags direkt hintereinander
+# hat (z.B. "TY - BOOK" gefolgt von "TY - THES" ohne dazwischenliegendes ER) -
+# dadurch verzaehlt sich synthesisr beim Zuordnen von Start-/End-Tags. Betrifft
+# u.a. PSYNDEX_B12 (identisch zum frueheren Problem bei LIVIVO.ris). Bei sauberen
+# Dateien ohne dieses Problem passiert nichts (no-op), daher gefahrlos ueberall
+# einsetzbar.
+read_ris_repaired <- function(path) {
+  lines <- readLines(path, encoding = "UTF-8")
+  is_duplicate_ty <- startsWith(lines, "TY  - ") &
+    startsWith(dplyr::lead(lines, default = ""), "TY  - ")
+  lines <- lines[!is_duplicate_ty]
+
+  tmp <- tempfile(fileext = ".ris")
+  writeLines(lines, tmp)
+  synthesisr::read_refs(tmp)
+}
+
+# Liest mehrere Dateien mit gleichem Schema ein und haengt sie aneinander.
+# read_fun ist die Einlesefunktion fuer einen einzelnen Dateipfad (z.B. read_csv,
+# readxl::read_xls, synthesisr::read_refs).
+read_multi <- function(files, read_fun, ...) {
+  result <- NULL
+  for (f in files) {
+    df <- flatten_list_columns(read_fun(f, ...))
+    if (is.null(result)) {
+      result <- df
+    } else {
+      result <- bind_rows(result, df)
+    }
+  }
+  result
+}
+
+# Gibt den Namen der ersten vorhandenen Spalte aus einer Liste von Kandidaten
+# zurueck (z.B. weil verschiedene RIS-Dialekte AU oder A1 fuer Autoren nutzen).
+pick_col <- function(df, candidates) {
+  if (is.null(candidates)) return(NULL)
+  for (cand in candidates) {
+    if (cand %in% names(df)) return(cand)
+  }
+  NULL
+}
+
+# Liest die FIS-Semikolon-CSV robust ein. FIS-Exporte hatten teils eine
+# fuehrende Leerzeile vor der eigentlichen Kopfzeile (BOM-Artefakt), teils
+# nicht -- ein fest codiertes skip = 1 hat deshalb schon einmal die echte
+# Kopfzeile uebersprungen und stattdessen die erste Datenzeile als Header
+# benutzt. Sucht die Zeile mit "FIS_ACN" (Beginn der echten Kopfzeile) und
+# ueberspringt nur bis dahin, unabhaengig davon, ob eine Leerzeile davorsteht.
+read_fis_csv <- function(path) {
+  raw_lines <- readLines(path, n = 5, encoding = "UTF-8")
+  header_line <- which(str_detect(raw_lines, "FIS_ACN"))[1]
+  skip_n <- if (!is.na(header_line)) header_line - 1 else 0
+  read_delim(path, delim = ";", quote = '"', skip = skip_n)
+}
+
+# Kombiniert mehrere moegliche Quellspalten fuer ein Feld ZEILENWEISE (nicht nur
+# die erste global vorhandene Spalte): wenn mehrere Dateien mit unterschiedlichen
+# RIS-Dialekten zusammengefuehrt werden (z.B. der ID_B12-Ordner mit mehreren
+# TecFinder-Exporten, von denen manche AU und andere A1 fuer Autoren nutzen),
+# koennen am Ende BEIDE Spalten im Data Frame existieren -- jede aber nur fuer
+# die Zeilen aus der jeweiligen Datei befuellt. pick_col() waehlt dann global nur
+# EINE Spalte (die erste vorhandene) und verliert dadurch Daten, die fuer manche
+# Zeilen in der jeweils anderen Spalte stehen. coalesce_cols() nimmt stattdessen
+# pro Zeile den ersten nicht-fehlenden Wert ueber alle Kandidatenspalten hinweg.
+coalesce_cols <- function(df, candidates) {
+  if (is.null(candidates)) return(rep(NA_character_, nrow(df)))
+  existing <- candidates[candidates %in% names(df)]
+  if (length(existing) == 0) return(rep(NA_character_, nrow(df)))
+
+  out <- rep(NA_character_, nrow(df))
+  for (col in existing) {
+    vals <- flatten_col(df[[col]])
+    still_missing <- is.na(out) | out == ""
+    out[still_missing] <- vals[still_missing]
+  }
+  out
+}
+
+# Bringt jeden Export auf ein einheitliches Schema: title, authors, abstract, doi,
+# database, doc_type. title_col/author_col/abstract_col/doi_col/database_col/
+# doc_type_col koennen ein einzelner Spaltenname oder ein Vektor von Kandidaten
+# sein (zeilenweise ueber coalesce_cols() kombiniert). Fehlt eine Spalte im
+# Quellexport, wird NA eingesetzt (database wird spaeter, falls NA, auf den
+# Quellennamen zurueckfallen -- siehe fill_database_fallback()).
+standardize_export <- function(df, source, title_col, author_col, abstract_col = NULL, doi_col = NULL,
+                                database_col = NULL, doc_type_col = NULL) {
   tibble(
     source = source,
-    title = flatten_col(df[[title_col]]),
-    authors = flatten_col(df[[author_col]]),
-    abstract = if (!is.null(abstract_col)) flatten_col(df[[abstract_col]]) else NA_character_,
-    doi = if (!is.null(doi_col)) flatten_col(df[[doi_col]]) else NA_character_
+    title = coalesce_cols(df, title_col),
+    authors = coalesce_cols(df, author_col),
+    abstract = coalesce_cols(df, abstract_col),
+    doi = coalesce_cols(df, doi_col),
+    database = coalesce_cols(df, database_col),
+    doc_type = coalesce_cols(df, doc_type_col)
   )
 }
 
-papers_combined <- bind_rows(
-  standardize_export(papers_wos, "wos", "Article Title", "Authors", "Abstract", "DOI"),
-  standardize_export(papers_apa, "apa", "title", "contributors", "abstract", "doi"),
-  standardize_export(papers_tecfinder, "tecfinder", "Titel", "Autor"),
-  standardize_export(papers_works, "works", "Title", "Author", "Abstract", "DOI"),
-  standardize_export(papers_livivo, "livivo", "title", "author", "N2")
-)
+# Setzt database auf den Quellennamen (source), wo keine feinere Datenbank-
+# Information vorhanden ist (z.B. FIS, OpenAlex, PQ, PSYNDEX, Scopus, wos_email
+# bilden je nur eine "Datenbank" ab; EBSCO und TecFinder liefern dagegen echte
+# Unterdatenbanken).
+fill_database_fallback <- function(df) {
+  df |> mutate(database = if_else(is.na(database) | database == "", source, database))
+}
 
-# Dedup über alle Exporte
-papers_combined_dedup <- find_duplicates(papers_combined$title,
-                                          method = "string_osa",
-                                          rm_punctuation = T,
-                                          to_lower = T)
-papers_combined_dedup <- extract_unique_references(papers_combined, matches = papers_combined_dedup)
+# Manche Quellen tragen statt eines echten Abstracts einen festen Platzhaltertext
+# ein (z.B. "[No abstract available]"), der bisher faelschlich als "Abstract
+# vorhanden" zaehlte, weil das Feld nicht leer ist. Diese Liste wird bei Bedarf
+# um weitere identifizierte Platzhalter ergaenzt (siehe "Wiederkehrende
+# Abstract-Texte"-Abschnitt weiter unten im Skript).
+known_placeholder_abstracts <- c("[No abstract available]")
+
+clean_placeholder_abstracts <- function(df) {
+  df |> mutate(abstract = if_else(abstract %in% known_placeholder_abstracts, NA_character_, abstract))
+}
+
+# Entfernt Datensaetze ohne Titel (title == NA oder leer), bevor sie in den
+# Dedup-Schritt gelangen -- z.B. leere/fehlerhafte Zeilen aus manchen CSV-
+# Exporten (insbesondere bei FIS beobachtet, vermutlich durch eingebettete
+# Zeilenumbrueche in Anfuehrungszeichen-Feldern, die den Zeilenumbruch der Datei
+# durcheinanderbringen). Ohne Titel kann find_duplicates() ohnehin nicht sinnvoll
+# clustern, und ein leerer Datensatz haette auch keine verwertbaren Autoren/
+# Abstract/DOI. Gibt zur Kontrolle eine Meldung mit der Anzahl entfernter
+# Datensaetze je Quelle aus.
+drop_empty_records <- function(df, block_label) {
+  is_empty <- is.na(df$title) | df$title == ""
+  if (any(is_empty)) {
+    dropped_by_source <- df[is_empty, ] |> count(source, sort = TRUE)
+    for (i in seq_len(nrow(dropped_by_source))) {
+      message(sprintf("%s: %d Datensaetze ohne Titel entfernt (Quelle: %s)",
+                       block_label, dropped_by_source$n[i], dropped_by_source$source[i]))
+    }
+  }
+  df[!is_empty, ]
+}
+
+# PSYNDEX (RIS) legt die DOI nicht in ein eigenes Feld, sondern vermischt sie im
+# Mehrfachfeld M1 mit Seitenzahl/Sprachcode etc. Diese Funktion extrahiert aus
+# jeder M1-Werteliste den ersten Eintrag, der wie eine DOI aussieht ("10....").
+extract_doi_from_m1 <- function(df) {
+  if (!"M1" %in% names(df)) {
+    return(rep(NA_character_, nrow(df)))
+  }
+  m1_col <- df[["M1"]]
+  out <- character(length(m1_col))
+  for (i in seq_along(m1_col)) {
+    values <- unlist(m1_col[[i]])
+    candidates <- values[grepl("^10\\.", values)]
+    if (length(candidates) > 0) {
+      out[i] <- candidates[1]
+    } else {
+      out[i] <- NA_character_
+    }
+  }
+  out
+}
+
+# Extrahiert aus einem RIS-Feld mit Praefix (z.B. TecFinders M3 "Datenbank: TEMA...")
+# den eigentlichen Wert nach dem Praefix. Robust gegenueber Listen- und
+# Zeichenketten-Spalten (je nachdem, ob die Datei einzeln oder ueber read_multi
+# eingelesen wurde).
+extract_tagged_value <- function(df, tag, prefix_pattern) {
+  if (!(tag %in% names(df))) {
+    return(rep(NA_character_, nrow(df)))
+  }
+  col <- df[[tag]]
+  out <- character(length(col))
+  for (i in seq_along(col)) {
+    values <- unlist(col[i])
+    matched <- values[str_detect(values, prefix_pattern)]
+    chosen <- if (length(matched) > 0) matched[1] else NA_character_
+    out[i] <- if (!is.na(chosen)) str_trim(str_remove(chosen, prefix_pattern)) else NA_character_
+  }
+  out
+}
+
+# PSYNDEX's N1-Feld vermischt den Dokumenttyp (kurze Grosschreibungs-Codes wie
+# "ARTIKEL", "MONO", "MONO ; DISS") mit frei formuliertem Text (z.B. Hinweise zur
+# Originalausgabe). Heuristik: der erste Wert, der ausschliesslich aus
+# Grossbuchstaben/Leerzeichen/Semikolons besteht, wird als Dokumenttyp gewertet -
+# freier Text enthaelt fast immer Kleinbuchstaben oder Satzzeichen.
+# WICHTIG: synthesisr mappt den RIS-Tag N1 beim Einlesen auf eine Spalte namens
+# "notes", nicht auf "N1" (siehe z.B. colnames() eines frueher eingelesenen RIS-
+# Datensatzes) -- die Spalte hiess deshalb bisher nie "N1" und die Funktion gab
+# faelschlich immer NA zurueck. "N1" bleibt als Fallback fuer den Fall, dass eine
+# andere synthesisr-Version/ein anderer Parse-Pfad den Rohnamen doch beibehaelt.
+extract_psyndex_doctype <- function(df) {
+  tag_col <- pick_col(df, c("notes", "N1"))
+  if (is.null(tag_col)) {
+    return(rep(NA_character_, nrow(df)))
+  }
+  col <- df[[tag_col]]
+  out <- character(length(col))
+  for (i in seq_along(col)) {
+    values <- unlist(col[i])
+    candidates <- values[str_detect(values, "^[A-ZÄÖÜ ;]+$")]
+    out[i] <- if (length(candidates) > 0) candidates[1] else NA_character_
+  }
+  out
+}
+
+dedup_by_title <- function(df, title_col = "title") {
+  matches <- find_duplicates(df[[title_col]], method = "string_osa", rm_punctuation = T, to_lower = T)
+  extract_unique_references(df, matches = matches)
+}
+
+# Web of Science Exporte per E-Mail (Plain-Text-Tag-Format wie sonst als Datei,
+# aber aus Outlook kopiert). synthesisr::read_refs() kommt mit den Mehrzeilen-
+# Feldern (AU/AF ueber mehrere Zeilen ohne wiederholten Tag) nicht sauber klar,
+# deshalb wird hier direkt tag-basiert geparst. Fuer Autoren wird bewusst nicht
+# versucht, die Kurzform (AU) mit der Langform (AF) zeilenweise zu verknuepfen
+# (fehleranfaellig, falls beide Bloecke nicht exakt gleich viele Zeilen haben);
+# stattdessen wird nur AU verwendet, in der Reihenfolge, in der die Zeilen im
+# Dokument stehen. Gibt direkt das Zielschema (title/authors/abstract/doi) zurueck.
+parse_wos_plaintext <- function(path) {
+  raw <- readLines(path, encoding = "UTF-8")
+  fn_line <- which(str_starts(raw, "FN"))[1]
+  lines <- raw[fn_line:length(raw)]
+  lines <- lines[!str_detect(lines, "^_+$")]
+  lines <- lines[nzchar(str_trim(lines))]
+
+  records <- list()
+  current <- list()
+  current_tag <- NULL
+
+  for (line in lines) {
+    if (str_detect(line, "^(FN|VR)[ \t]")) next # Kopfzeilen ueberspringen
+    if (str_detect(line, "^EF([ \t].*)?$")) break # "End of File"-Fusszeile: Rest ignorieren
+
+    if (str_detect(line, "^ER([ \t].*)?$")) {
+      if (length(current) > 0) records[[length(records) + 1]] <- current
+      current <- list()
+      current_tag <- NULL
+      next
+    }
+
+    m <- str_match(line, "^([A-Z0-9]{2})[ \t]+(.*)$")
+    if (!is.na(m[1, 1])) {
+      tag <- m[1, 2]
+      val <- str_trim(m[1, 3])
+      current[[tag]] <- c(current[[tag]], val)
+      current_tag <- tag
+    } else if (!is.null(current_tag)) {
+      # Fortsetzungszeile ohne eigenen Tag (typisch fuer AU/AF/DE/C1 etc.)
+      current[[current_tag]] <- c(current[[current_tag]], str_trim(line))
+    }
+  }
+  if (length(current) > 0) records[[length(records) + 1]] <- current
+
+  out_rows <- vector("list", length(records))
+  for (i in seq_along(records)) {
+    r <- records[[i]]
+    out_rows[[i]] <- tibble(
+      authors = if (!is.null(r$AU)) paste(r$AU, collapse = "; ") else NA_character_,
+      title = if (!is.null(r$TI)) paste(r$TI, collapse = " ") else NA_character_,
+      abstract = if (!is.null(r$AB)) paste(r$AB, collapse = " ") else NA_character_,
+      doi = if (!is.null(r$DI)) r$DI[1] else NA_character_,
+      doc_type = if (!is.null(r$DT)) paste(r$DT, collapse = "; ") else NA_character_
+    )
+  }
+  out <- bind_rows(out_rows)
+
+  # Sicherheitsnetz: leere "Datensaetze" ohne Titel/Autoren (z.B. durch eine nicht
+  # erkannte Fusszeile) wieder rauswerfen, statt sie stillschweigend mitzuzaehlen.
+  out |> filter(!is.na(title) | !is.na(authors))
+}
+
+# WoS liefert pro E-Mail-Export offenbar nur eine begrenzte Anzahl Datensaetze,
+# daher liegen mehrere nummerierte Teil-Exporte in einem Ordner (z.B.
+# "..._1_400.txt", "..._401_800.txt", ...). Der Dateiname kodiert den erwarteten
+# Datensatz-Bereich, damit laesst sich pruefen, ob wirklich alle Datensaetze
+# angekommen sind - warnt statt hart abzubrechen, damit ein einzelner
+# problematischer Teil-Export nicht das Einlesen der restlichen verhindert.
+read_wos_email_folder <- function(folder) {
+  files <- list.files(folder, pattern = "\\.txt$", full.names = TRUE)
+  result <- NULL
+  for (f in files) {
+    df <- parse_wos_plaintext(f)
+
+    m <- str_match(basename(f), "_(\\d+)_(\\d+)\\.txt$")
+    if (!is.na(m[1, 1])) {
+      range_start <- as.integer(m[1, 2])
+      range_end <- as.integer(m[1, 3])
+      expected_n <- range_end - range_start + 1
+      if (nrow(df) == expected_n) {
+        message(sprintf("%s: %d/%d Datensaetze wie erwartet eingelesen", basename(f), nrow(df), expected_n))
+      } else {
+        warning(sprintf(
+          "%s: erwartet %d Datensaetze (Bereich %d-%d laut Dateiname), aber %d eingelesen",
+          basename(f), expected_n, range_start, range_end, nrow(df)
+        ))
+      }
+    } else {
+      warning(sprintf("%s: Datensatz-Bereich konnte nicht aus dem Dateinamen gelesen werden", basename(f)))
+    }
+
+    if (is.null(result)) result <- df else result <- bind_rows(result, df)
+  }
+  result
+}
 ```
 
-## Sprachfilter (nur Englisch/Deutsch)
+## Einlesen und Zusammenfuehren: Block B12
 
 ```{r}
-library(cld2)
+block <- "B12"
 
-# Spracherkennung anhand von Titel + Abstract (robuster als nur Titel allein)
-papers_combined_dedup <- papers_combined_dedup |>
-  mutate(
-    detect_text = paste(title, abstract) |> str_squish(),
-    detected_lang = cld2::detect_language(detect_text)
-  )
+# EBSCO (APA-Schema: title, abstract, contributors, doi)
+papers_ebsco_b12 <- read_csv(here::here("papers", paste0("EBSCO_", block, "_25_08.csv")))
 
-papers_combined_dedup_en_de <- papers_combined_dedup |>
-  filter(detected_lang %in% c("en", "de"))
+# FIS -- Semikolon-getrennt, siehe read_fis_csv() oben fuer die Kopfzeilen-Erkennung.
+papers_fis_b12 <- read_fis_csv(here::here("papers", paste0("FIS_", block, "_25_08.csv")))
+
+# OpenAlex-Export (Title, Author, Abstract, DOI) wird eingelesen, aber bewusst
+# NICHT in papers_combined_b12 aufgenommen (siehe Entscheidung unten bei
+# standardize_export): OpenAlex lieferte den grossen Mehrheit der nach dem
+# Dedup weiterhin fehlenden Abstracts (86.8%), und eine Stichprobe der nur ueber
+# OpenAlex gefundenen Datensaetze (4.468 ueber B12+B13) wirkte inhaltlich von
+# geringer Qualitaet/Relevanz. Mit sieben weiteren Datenbanken bleibt die
+# Suche trotzdem breit abgedeckt.
+papers_oa_b12 <- read_csv(here::here("papers", paste0("OA_", block, "_25_08.csv")))
+
+# ID-Ordner: mehrere TecFinder-Exporte im RIS-Format (EndNote-Dialekt: T1/A1/DO/N2)
+papers_id_b12_files <- list.files(here::here("papers", paste0("ID_", block, "_25_08")), pattern = "\\.ris$", full.names = TRUE)
+papers_id_b12 <- read_multi(papers_id_b12_files, read_ris_repaired)
+
+# PQ-Ordner: mehrere WoS-artige .xls-Exporte (reduzierte Spalten, kein Abstract).
+# Wird eingelesen, aber bewusst NICHT in papers_combined_b12 aufgenommen (siehe
+# standardize_export unten): PQ hat serienmaessig gar kein Abstract-Feld und war
+# nach OpenAlex die zweitgroesste Quelle fehlender Abstracts (11.4%, ~597
+# Datensaetze) -- gleiche Begruendung wie bei OpenAlex.
+papers_pq_b12_files <- list.files(here::here("papers", paste0("PQ_", block, "_25_08")), pattern = "\\.xls$", full.names = TRUE)
+papers_pq_b12 <- read_multi(papers_pq_b12_files, readxl::read_xls)
+
+# PSYNDEX (RIS, wie LIVIVO) -- DOI steckt im Mehrfachfeld M1, Dokumenttyp
+# (bestmoeglich) im Mehrfachfeld N1
+papers_psyndex_b12 <- read_ris_repaired(here::here("papers", paste0("PSYNDEX_", block, "_25_08.ris")))
+papers_psyndex_b12$doi_extracted <- extract_doi_from_m1(papers_psyndex_b12)
+papers_psyndex_b12$doc_type_extracted <- extract_psyndex_doctype(papers_psyndex_b12)
+
+# TecFinder: Datenbank/Dokumenttyp stecken in M3 ("Datenbank: ...") bzw.
+# M2 ("Dokumenttyp: ...") und muessen vom Praefix befreit werden.
+papers_id_b12$database_extracted <- extract_tagged_value(papers_id_b12, "M3", "^Datenbank:\\s*")
+papers_id_b12$doc_type_extracted <- extract_tagged_value(papers_id_b12, "M2", "^Dokumenttyp:\\s*")
+
+# WoS-Ordner: mehrere nummerierte E-Mail-Teil-Exporte (Plain-Text-Tag-Format,
+# z.B. "..._1_400.txt"). Datum im Ordnernamen weicht von den anderen Quellen ab
+# (26_08 statt 25_08), da dieser Export an einem anderen Tag erstellt wurde.
+# Liefert bereits das Zielschema (title/authors/abstract/doi/doc_type).
+papers_wos_email_b12 <- read_wos_email_folder(here::here("papers", paste0("WOS_", block, "_26_08")))
+
+# Scopus-Export (Title, Authors, Abstract, DOI, Document Type)
+papers_sco_b12 <- read_csv(here::here("papers", paste0("SCO_", block, "_28_08.csv")))
+
+papers_combined_b12 <- bind_rows(
+  standardize_export(papers_ebsco_b12, "ebsco", "title", "contributors", "abstract", "doi",
+                      "longDBName", "docTypes"),
+  standardize_export(papers_fis_b12, "fis", "TIT", "AUT", "ABS", "DOI",
+                      NULL, "DOK"),
+  # OpenAlex bewusst ausgeschlossen -- siehe Kommentar bei papers_oa_b12 oben.
+  standardize_export(papers_id_b12, "id_tecfinder", c("title", "T1"), c("author", "A1"), c("N2", "abstract"), c("doi", "DO", "DI"),
+                      "database_extracted", "doc_type_extracted"),
+  # PQ bewusst ausgeschlossen -- siehe Kommentar bei papers_pq_b12 oben.
+  standardize_export(papers_psyndex_b12, "psyndex", "title", "author", c("N2", "abstract"), "doi_extracted",
+                      NULL, "doc_type_extracted"),
+  standardize_export(papers_wos_email_b12, "wos_email", "title", "authors", "abstract", "doi",
+                      NULL, "doc_type"),
+  standardize_export(papers_sco_b12, "scopus", "Title", "Authors", "Abstract", "DOI",
+                      NULL, "Document Type")
+) |> fill_database_fallback() |> clean_placeholder_abstracts()
+
+papers_combined_b12 <- drop_empty_records(papers_combined_b12, "Block B12")
+
+papers_b12_dedup_matches <- find_duplicates(papers_combined_b12$title,
+                                             method = "string_osa",
+                                             rm_punctuation = T,
+                                             to_lower = T)
+papers_b12_dedup <- extract_unique_references(papers_combined_b12, matches = papers_b12_dedup_matches)
+
+message(sprintf("Block B12: %d Datensaetze eingelesen, %d nach Dedup", nrow(papers_combined_b12), nrow(papers_b12_dedup)))
 ```
 
+## Einlesen und Zusammenfuehren: Block B13
 
+```{r}
+block <- "B13"
+
+# EBSCO
+papers_ebsco_b13 <- read_csv(here::here("papers", paste0("EBSCO_", block, "_25_08.csv")))
+
+# FIS -- siehe read_fis_csv() oben fuer die Kopfzeilen-Erkennung.
+papers_fis_b13 <- read_fis_csv(here::here("papers", paste0("FIS_", block, "_25_08.csv")))
+
+# OpenAlex -- bewusst nicht in papers_combined_b13 aufgenommen (siehe Begruendung
+# beim B12-Block oben).
+papers_oa_b13 <- read_csv(here::here("papers", paste0("OA_", block, "_25_08.csv")))
+
+# ID: fuer B13 liegt nur eine einzelne .ris-Datei vor (kein Ordner mit mehreren
+# TecFinder-Exporten wie bei B12), aber im selben EndNote-Dialekt.
+papers_id_b13 <- read_ris_repaired(here::here("papers", paste0("ID_", block, "_25_08.ris")))
+papers_id_b13$database_extracted <- extract_tagged_value(papers_id_b13, "M3", "^Datenbank:\\s*")
+papers_id_b13$doc_type_extracted <- extract_tagged_value(papers_id_b13, "M2", "^Dokumenttyp:\\s*")
+
+# PQ-Ordner -- bewusst nicht in papers_combined_b13 aufgenommen (siehe
+# Begruendung beim B12-Block oben).
+papers_pq_b13_files <- list.files(here::here("papers", paste0("PQ_", block, "_25_08")), pattern = "\\.xls$", full.names = TRUE)
+papers_pq_b13 <- read_multi(papers_pq_b13_files, readxl::read_xls)
+
+# PSYNDEX
+papers_psyndex_b13 <- read_ris_repaired(here::here("papers", paste0("PSYNDEX_", block, "_25_08.ris")))
+papers_psyndex_b13$doi_extracted <- extract_doi_from_m1(papers_psyndex_b13)
+papers_psyndex_b13$doc_type_extracted <- extract_psyndex_doctype(papers_psyndex_b13)
+
+# WoS-Ordner (siehe B12-Block oben)
+papers_wos_email_b13 <- read_wos_email_folder(here::here("papers", paste0("WOS_", block, "_26_08")))
+
+# Scopus-Export
+papers_sco_b13 <- read_csv(here::here("papers", paste0("SCO_", block, "_28_08.csv")))
+
+papers_combined_b13 <- bind_rows(
+  standardize_export(papers_ebsco_b13, "ebsco", "title", "contributors", "abstract", "doi",
+                      "longDBName", "docTypes"),
+  standardize_export(papers_fis_b13, "fis", "TIT", "AUT", "ABS", "DOI",
+                      NULL, "DOK"),
+  # OpenAlex bewusst ausgeschlossen -- siehe Kommentar bei papers_oa_b13 oben.
+  standardize_export(papers_id_b13, "id_tecfinder", c("title", "T1"), c("author", "A1"), c("N2", "abstract"), c("doi", "DO", "DI"),
+                      "database_extracted", "doc_type_extracted"),
+  # PQ bewusst ausgeschlossen -- siehe Kommentar bei papers_pq_b13 oben.
+  standardize_export(papers_psyndex_b13, "psyndex", "title", "author", c("N2", "abstract"), "doi_extracted",
+                      NULL, "doc_type_extracted"),
+  standardize_export(papers_wos_email_b13, "wos_email", "title", "authors", "abstract", "doi",
+                      NULL, "doc_type"),
+  standardize_export(papers_sco_b13, "scopus", "Title", "Authors", "Abstract", "DOI",
+                      NULL, "Document Type")
+) |> fill_database_fallback() |> clean_placeholder_abstracts()
+
+papers_combined_b13 <- drop_empty_records(papers_combined_b13, "Block B13")
+
+papers_b13_dedup_matches <- find_duplicates(papers_combined_b13$title,
+                                             method = "string_osa",
+                                             rm_punctuation = T,
+                                             to_lower = T)
+
+papers_b13_dedup <- extract_unique_references(papers_combined_b13, matches = papers_b13_dedup_matches)
+
+message(sprintf("Block B13: %d Datensaetze eingelesen, %d nach Dedup", nrow(papers_combined_b13), nrow(papers_b13_dedup)))
+```
+
+## Ausschluss nach Dokumenttyp
+
+```{r}
+# Dokumenttypen, die laut Screening-Vorgabe ausgeschlossen werden sollen (z.B.
+# Editorials, Leserbriefe, Buchbesprechungen, Konferenz-Abstracts etc. -- keine
+# eigenstaendigen Forschungsbeitraege). Angewendet auf den finalen, deduplizierten
+# doc_type (das per-Feld-Merge von extract_unique_references waehlt je Cluster
+# den laengsten vorhandenen Wert). Datensaetze ohne doc_type (nicht jede Quelle
+# liefert dieses Feld) werden NICHT ausgeschlossen, da das Kriterium auf sie
+# nicht anwendbar ist.
+excluded_doc_types <- c(
+  "Abstract", "Book Review", "Comment/Reply",
+  "Editorial", "Editorial Material", "Interview", "Letter", "Letter to the Editor",
+  "Meeting Abstract", "News Item", "Review-Book",
+  "Short survey", "Speech", "Symposium", "Themenheft; Zeitschriftenaufsatz"
+)
+
+papers_b12_final <- papers_b12_dedup |> filter(is.na(doc_type) | !(doc_type %in% excluded_doc_types))
+papers_b13_final <- papers_b13_dedup |> filter(is.na(doc_type) | !(doc_type %in% excluded_doc_types))
+
+message(sprintf("Block B12: %d von %d Datensaetzen nach Dokumenttyp-Ausschluss entfernt (%d verbleiben)",
+                 nrow(papers_b12_dedup) - nrow(papers_b12_final), nrow(papers_b12_dedup), nrow(papers_b12_final)))
+message(sprintf("Block B13: %d von %d Datensaetzen nach Dokumenttyp-Ausschluss entfernt (%d verbleiben)",
+                 nrow(papers_b13_dedup) - nrow(papers_b13_final), nrow(papers_b13_dedup), nrow(papers_b13_final)))
+
+# Kontrolle: welche der ausgeschlossenen Typen kamen tatsaechlich vor, und wie oft?
+excluded_doc_type_counts <- bind_rows(
+  papers_b12_dedup |> filter(doc_type %in% excluded_doc_types) |> mutate(block = "B12", .before = 1),
+  papers_b13_dedup |> filter(doc_type %in% excluded_doc_types) |> mutate(block = "B13", .before = 1)
+) |>
+  count(doc_type, sort = TRUE)
+excluded_doc_type_counts
+
+# Zusaetzlich: nach dem Dokumenttyp-Ausschluss verbleibende Datensaetze ohne
+# Titel oder ohne Abstract entfernen (title/abstract == NA oder "") -- ohne
+# beides ist ein Datensatz fuers Screening nicht brauchbar.
+n_b12_before_completeness <- nrow(papers_b12_final)
+n_b13_before_completeness <- nrow(papers_b13_final)
+
+papers_b12_final <- papers_b12_final |>
+  filter(!is.na(title), title != "", !is.na(abstract), abstract != "")
+papers_b13_final <- papers_b13_final |>
+  filter(!is.na(title), title != "", !is.na(abstract), abstract != "")
+
+message(sprintf("Block B12: %d Datensaetze ohne Titel/Abstract zusaetzlich entfernt (%d verbleiben)",
+                 n_b12_before_completeness - nrow(papers_b12_final), nrow(papers_b12_final)))
+message(sprintf("Block B13: %d Datensaetze ohne Titel/Abstract zusaetzlich entfernt (%d verbleiben)",
+                 n_b13_before_completeness - nrow(papers_b13_final), nrow(papers_b13_final)))
+```
+
+## Kontrolle: gehen beim Dedup Abstracts verloren?
+
+```{r}
+# WICHTIG (Erkenntnis nach laengerer Fehlersuche): extract_unique_references()
+# behaelt NICHT einfach "die erste Zeile" eines Duplikat-Clusters. Im Sourcecode
+# (type = "merge", der Standard) wird JEDE SPALTE EINZELN ueber alle Zeilen des
+# Clusters aufgefuellt -- pro Spalte gewinnt der Wert mit den meisten Zeichen
+# (nchar), NA zaehlt als 0. D.h. ein vorhandener Abstract/DOI wird bereits vom
+# Standardverhalten korrekt bevorzugt; es geht dabei nichts verloren. (Eine
+# fruehere Version dieses Skripts ging faelschlich von "erste Zeile gewinnt"
+# aus und implementierte deshalb eine eigene merge_duplicate_clusters()-Funktion
+# -- die war unnoetig, siehe print(synthesisr::extract_unique_references).)
+#
+# Diese Funktion prueft direkt am tatsaechlichen Ergebnis (nicht an einer
+# Annahme ueber das Verhalten), ob ein Cluster, das irgendwo einen Abstract
+# hatte, im deduplizierten Datensatz trotzdem ohne Abstract dasteht.
+validate_no_abstract_loss <- function(combined_df, dedup_df, matches) {
+  has_abstract <- !is.na(combined_df$abstract) & combined_df$abstract != ""
+  # tapply sortiert nach den (numerischen) Cluster-Labels aufsteigend -- exakt
+  # dieselbe Reihenfolge, die extract_unique_references() intern ueber split()
+  # erzeugt, daher richtungssicher mit dedup_df's Zeilenreihenfolge vergleichbar.
+  cluster_has_abstract <- tapply(has_abstract, matches, any)
+  dedup_has_abstract <- !is.na(dedup_df$abstract) & dedup_df$abstract != ""
+
+  n_should_have <- sum(cluster_has_abstract)
+  n_actually_missing <- sum(cluster_has_abstract & !dedup_has_abstract)
+
+  tibble(
+    n_cluster_mit_abstract_irgendwo = n_should_have,
+    n_davon_im_ergebnis_fehlend = n_actually_missing,
+    anteil_verloren_pct = if (n_should_have > 0) round(100 * n_actually_missing / n_should_have, 1) else 0
+  )
+}
+
+abstract_loss_b12 <- validate_no_abstract_loss(papers_combined_b12, papers_b12_dedup, papers_b12_dedup_matches) |>
+  mutate(block = "B12", .before = 1)
+abstract_loss_b13 <- validate_no_abstract_loss(papers_combined_b13, papers_b13_dedup, papers_b13_dedup_matches) |>
+  mutate(block = "B13", .before = 1)
+
+abstract_loss_summary <- bind_rows(abstract_loss_b12, abstract_loss_b13)
+abstract_loss_summary # anteil_verloren_pct sollte 0 sein
+
+# Vorher/nachher-Abdeckung: der Anstieg (falls vorhanden) kommt daher, dass
+# doppelte Zeilen OHNE Abstract in Zeilen MIT Abstract aufgehen, sobald
+# irgendeine Kopie im Cluster einen hatte.
+abstract_counts <- tibble(
+  block = c("B12", "B13"),
+  n_vorher = c(nrow(papers_combined_b12), nrow(papers_combined_b13)),
+  abstract_vorher = c(sum(!is.na(papers_combined_b12$abstract) & papers_combined_b12$abstract != ""),
+                       sum(!is.na(papers_combined_b13$abstract) & papers_combined_b13$abstract != "")),
+  n_nachher = c(nrow(papers_b12_dedup), nrow(papers_b13_dedup)),
+  abstract_nachher = c(sum(!is.na(papers_b12_dedup$abstract) & papers_b12_dedup$abstract != ""),
+                        sum(!is.na(papers_b13_dedup$abstract) & papers_b13_dedup$abstract != ""))
+) |>
+  mutate(
+    abstract_pct_vorher = round(100 * abstract_vorher / n_vorher, 1),
+    abstract_pct_nachher = round(100 * abstract_nachher / n_nachher, 1)
+  )
+abstract_counts
+```
+
+## Analyse: wo fehlen Abstracts?
+
+```{r}
+# Beide Bloecke werden hier VOR dem Dedup zusammengefasst, weil das Dedup die
+# Quellen-Zuordnung verzerren wuerde (ein Titel wird beim Dedup genau einer
+# ueberlebenden Quelle zugeordnet, auch wenn er in mehreren Quellen vorkam) -
+# fuer eine Analyse "welche Quelle liefert wie oft einen Abstract" sind daher
+# alle urspruenglichen Datensaetze relevant, nicht nur die deduplizierten.
+papers_all_raw <- bind_rows(
+  papers_combined_b12 |> mutate(block = "B12", .before = 1),
+  papers_combined_b13 |> mutate(block = "B13", .before = 1)
+) |>
+  mutate(has_abstract = !is.na(abstract) & abstract != "")
+
+# 1) Nach Quelle (Anbieter)
+missing_by_source <- papers_all_raw |>
+  group_by(source) |>
+  summarise(
+    n = n(),
+    abstract_fehlt_pct = round(100 * mean(!has_abstract), 1),
+    .groups = "drop"
+  ) |>
+  arrange(desc(abstract_fehlt_pct))
+missing_by_source
+
+# 2) Nach Quelle + Datenbank (feinere Ebene, z.B. einzelne EBSCO-Unterdatenbanken
+# oder TecFinder-Datenbanken)
+missing_by_source_database <- papers_all_raw |>
+  group_by(source, database) |>
+  summarise(
+    n = n(),
+    abstract_fehlt_pct = round(100 * mean(!has_abstract), 1),
+    .groups = "drop"
+  ) |>
+  arrange(desc(abstract_fehlt_pct))
+missing_by_source_database
+
+# 3) Nach Dokumenttyp (nur Datensaetze, fuer die ueberhaupt ein Dokumenttyp
+# vorliegt -- nicht jede Quelle liefert dieses Feld)
+missing_by_doc_type <- papers_all_raw |>
+  filter(!is.na(doc_type) & doc_type != "") |>
+  group_by(doc_type) |>
+  summarise(
+    n = n(),
+    abstract_fehlt_pct = round(100 * mean(!has_abstract), 1),
+    .groups = "drop"
+  ) |>
+  arrange(desc(abstract_fehlt_pct))
+missing_by_doc_type
+
+# 4) Nach Quelle + Dokumenttyp kombiniert (z.B. "PSYNDEX-Dissertationen haben
+# fast nie einen Abstract, PSYNDEX-Artikel dagegen meistens")
+missing_by_source_doc_type <- papers_all_raw |>
+  filter(!is.na(doc_type) & doc_type != "") |>
+  group_by(source, doc_type) |>
+  summarise(
+    n = n(),
+    abstract_fehlt_pct = round(100 * mean(!has_abstract), 1),
+    .groups = "drop"
+  ) |>
+  arrange(desc(abstract_fehlt_pct))
+missing_by_source_doc_type
+
+ggplot(missing_by_source |> mutate(source = fct_reorder(source, abstract_fehlt_pct)),
+       aes(x = source, y = abstract_fehlt_pct)) +
+  geom_col(fill = "#2563EB", width = 0.6) +
+  geom_text(aes(label = sprintf("%.1f%%", abstract_fehlt_pct)), hjust = -0.15, size = 3.5, color = "#1F2937") +
+  coord_flip(clip = "off") +
+  scale_y_continuous(limits = c(0, 100), expand = expansion(mult = c(0, 0.1))) +
+  labs(
+    title = "Fehlende Abstracts nach Quelle",
+    subtitle = "Anteil der Datensaetze ohne Abstract, B12+B13 vor Dedup",
+    x = NULL, y = "Abstract fehlt (%)"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.major.y = element_blank(), panel.grid.minor = element_blank(), plot.title = element_text(face = "bold"))
+```
+
+## Analyse: wo fehlt der Abstract noch nach dem Dedup?
+
+```{r}
+# Die Analyse oben zeigt, welche Quelle EINZELN selten Abstracts liefert -- das
+# ist aber weniger relevant, sobald das Dedup erfolgreich jeden verfuegbaren
+# Abstract in den ueberlebenden Datensatz uebernimmt (siehe Validierung oben:
+# 0% Verlust). Die eigentlich interessante Frage ist jetzt: bei welchen Papers
+# bleibt der Abstract auch NACH dem Dedup fehlend -- und lag das daran, dass es
+# nur in EINER Datenbank gefunden wurde (keine Chance auf einen Abstract von
+# anderswo), oder war das Paper in MEHREREN Datenbanken vertreten, von denen
+# aber KEINE einen Abstract hatte (das waere der eigentlich bedauerliche Fall)?
+#
+# Wichtig: extract_unique_references() behaelt in der Spalte "source" nur noch
+# den laengsten Quellennamen des Clusters, nicht mehr alle beteiligten Quellen.
+# Um zu wissen, welche Datenbanken fuer ein Paper verfuegbar waren, muss das
+# hier erneut aus papers_combined_b1X + der Cluster-Zuordnung (matches)
+# bestimmt werden -- in derselben, durch split() sortierten Cluster-Reihenfolge
+# wie extract_unique_references() sie erzeugt (siehe validate_no_abstract_loss
+# oben), damit die Zeilen exakt zu papers_b1X_dedup passen.
+cluster_source_info <- function(combined_df, matches) {
+  cluster_ids_sorted <- sort(unique(matches))
+  n <- length(cluster_ids_sorted)
+  n_sources <- integer(n)
+  source_combo <- character(n)
+
+  for (i in seq_len(n)) {
+    idx <- which(matches == cluster_ids_sorted[i])
+    srcs <- sort(unique(combined_df$source[idx]))
+    n_sources[i] <- length(srcs)
+    source_combo[i] <- paste(srcs, collapse = " + ")
+  }
+  tibble(n_sources = n_sources, source_combo = source_combo)
+}
+
+b12_info <- bind_cols(papers_b12_dedup, cluster_source_info(papers_combined_b12, papers_b12_dedup_matches))
+b13_info <- bind_cols(papers_b13_dedup, cluster_source_info(papers_combined_b13, papers_b13_dedup_matches))
+
+papers_dedup_enriched <- bind_rows(
+  b12_info |> mutate(block = "B12", .before = 1),
+  b13_info |> mutate(block = "B13", .before = 1)
+) |>
+  mutate(has_abstract = !is.na(abstract) & abstract != "")
+
+# 1) Gesamtquote nach Dedup
+message(sprintf("Abstract fehlt nach Dedup: %.1f%% (B12+B13 zusammen)",
+                 100 * mean(!papers_dedup_enriched$has_abstract)))
+
+# 2) Von den weiterhin fehlenden: nur eine Quelle vs. mehrere Quellen ohne Erfolg
+missing_by_coverage <- papers_dedup_enriched |>
+  filter(!has_abstract) |>
+  mutate(abdeckung = if_else(n_sources == 1, "nur 1 Datenbank", "mehrere Datenbanken (keine mit Abstract)")) |>
+  count(abdeckung) |>
+  mutate(anteil_pct = round(100 * n / sum(n), 1))
+missing_by_coverage
+
+# 3) Bei "mehrere Datenbanken, trotzdem kein Abstract": welche Kombinationen
+# treten am haeufigsten auf? Das zeigt, welche Datenbank-Ueberschneidungen die
+# Luecke NICHT schliessen.
+missing_source_combos <- papers_dedup_enriched |>
+  filter(!has_abstract, n_sources > 1) |>
+  count(source_combo, sort = TRUE) |>
+  mutate(anteil_pct = round(100 * n / sum(n), 1)) |>
+  slice_head(n = 10)
+missing_source_combos
+
+# 4) Dokumenttyp der weiterhin fehlenden Faelle (z.B. Dissertationen/Berichte,
+# die generell selten einen Abstract in irgendeiner Datenbank haben)
+missing_doc_type_post_dedup <- papers_dedup_enriched |>
+  filter(!has_abstract, !is.na(doc_type) & doc_type != "") |>
+  count(doc_type, sort = TRUE) |>
+  mutate(anteil_pct = round(100 * n / sum(n), 1)) |>
+  slice_head(n = 10)
+missing_doc_type_post_dedup
+
+# 5) Wer steckt hinter den Dokumenttypen? (98.7% der Luecken sind ohnehin nur in
+# einer Datenbank vertreten, daher ist "source" hier fast immer eindeutig, nicht
+# nur der laengste Name aus mehreren.)
+missing_source_doc_type_post_dedup <- papers_dedup_enriched |>
+  filter(!has_abstract, !is.na(doc_type) & doc_type != "") |>
+  count(source, doc_type, sort = TRUE) |>
+  mutate(anteil_pct = round(100 * n / sum(n), 1)) |>
+  slice_head(n = 15)
+missing_source_doc_type_post_dedup
+
+
+missing_source_doc_type_post_dedup <- papers_dedup_enriched |>
+  filter(!has_abstract, !is.na(doc_type) & doc_type != "") |>
+  count(source, sort = TRUE) |>
+  mutate(anteil_pct = round(100 * n / sum(n), 1)) |>
+  slice_head(n = 15)
+missing_source_doc_type_post_dedup
+```
+
+## Wiederkehrende Abstract-Texte (vermutliche Platzhalter)
+
+```{r}
+# Manche Quellen tragen statt eines echten Abstracts einen festen Platzhalter-
+# text ein (z.B. "[No abstract available]", bereits oben via
+# clean_placeholder_abstracts() zu NA korrigiert). Ein echter Abstract ist so
+# gut wie nie wortidentisch zu einem anderen Paper -- taucht derselbe Text also
+# mehrfach auf, ist das ein starkes Indiz fuer einen weiteren, bisher nicht
+# erkannten Platzhalter statt echtem Inhalt.
+papers_dedup_all <- bind_rows(
+  papers_b12_dedup |> mutate(block = "B12", .before = 1),
+  papers_b13_dedup |> mutate(block = "B13", .before = 1)
+)
+
+duplicate_abstracts <- papers_dedup_all |>
+  filter(!is.na(abstract), abstract != "") |>
+  count(abstract, sort = TRUE) |>
+  filter(n > 1)
+
+duplicate_abstracts
+
+# Fallbezogene Ansicht: fuer jeden wiederkehrenden Abstract-Text alle Faelle,
+# in denen er auftaucht (Titel/Quelle/Block), zum manuellen Durchsehen -- sortiert
+# nach Haeufigkeit des Textes und dann nach dem Text selbst, damit alle Faelle
+# desselben Textes zusammenstehen.
+duplicate_abstract_cases <- papers_dedup_all |>
+  filter(abstract %in% duplicate_abstracts$abstract) |>
+  select(block, source, title, doc_type, abstract) |>
+  left_join(duplicate_abstracts, by = "abstract") |>
+  arrange(desc(n), abstract, block)
+
+duplicate_abstract_cases
+```
+
+## Vergleich verschiedener Duplikaterkennungs-Algorithmen
+
+```{r}
+# Vergleicht mehrere Distanzmasse, die find_duplicates() fuer den Titelabgleich
+# nutzen kann:
+# - "exact": keine Unschaerfe, Titel muessen (nach to_lower/rm_punctuation)
+#   exakt gleich sein -- dient als Untergrenze/Baseline.
+# - "string_osa": Optimal String Alignment (eingeschraenkte Damerau-Levenshtein-
+#   Distanz) -- zaehlt Einfuegen/Loeschen/Ersetzen/Vertauschen benachbarter
+#   Zeichen. Der bisher im Skript verwendete Standard.
+# - "string_jw": Jaro-Winkler -- unschaerfer Aehnlichkeitswert, der uebereinstimmende
+#   Anfaenge staerker gewichtet als Abweichungen am Ende. Gut geeignet, wenn Titel
+#   vorne identisch sind, aber z.B. ein Untertitel fehlt/abweicht.
+# - "fingerprint": token-basiert -- zerlegt den Titel in Woerter, sortiert und
+#   dedupliziert sie, vergleicht dann die "Fingerabdruecke". Erkennt Duplikate
+#   auch bei vertauschter Wortreihenfolge, ist aber unempfindlich gegenueber
+#   Tippfehlern innerhalb eines Wortes.
+compare_dedup_methods <- function(titles, methods) {
+  n_total <- length(titles)
+  results <- vector("list", length(methods))
+
+  for (i in seq_along(methods)) {
+    method <- methods[i]
+    t_start <- Sys.time()
+    matches <- tryCatch(
+      find_duplicates(titles, method = method, rm_punctuation = TRUE, to_lower = TRUE),
+      error = function(e) NULL
+    )
+    elapsed <- round(as.numeric(difftime(Sys.time(), t_start, units = "secs")), 2)
+
+    if (is.null(matches)) {
+      results[[i]] <- tibble(method = method, n_total = n_total, n_unique = NA_integer_,
+                              n_duplicates_removed = NA_integer_, laufzeit_s = elapsed,
+                              status = "Fehler / nicht unterstuetzt")
+    } else {
+      n_unique <- length(unique(matches))
+      results[[i]] <- tibble(method = method, n_total = n_total, n_unique = n_unique,
+                              n_duplicates_removed = n_total - n_unique, laufzeit_s = elapsed,
+                              status = "OK")
+    }
+  }
+  bind_rows(results)
+}
+
+dedup_methods_to_test <- c("exact", "string_osa", "string_jw", "fingerprint")
+
+dedup_comparison_b12 <- compare_dedup_methods(papers_combined_b12$title, dedup_methods_to_test) |>
+  mutate(block = "B12", .before = 1)
+dedup_comparison_b13 <- compare_dedup_methods(papers_combined_b13$title, dedup_methods_to_test) |>
+  mutate(block = "B13", .before = 1)
+
+dedup_comparison <- bind_rows(dedup_comparison_b12, dedup_comparison_b13)
+dedup_comparison
+
+dedup_comparison_plot_data <- dedup_comparison |>
+  filter(status == "OK") |>
+  mutate(method = fct_reorder(method, n_duplicates_removed, .fun = sum))
+
+ggplot(dedup_comparison_plot_data, aes(x = method, y = n_duplicates_removed, fill = block)) +
+  geom_col(position = position_dodge(width = 0.7), width = 0.6) +
+  geom_text(aes(label = n_duplicates_removed),
+            position = position_dodge(width = 0.7), hjust = -0.15, size = 3.3, color = "#1F2937") +
+  coord_flip(clip = "off") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+  scale_fill_manual(values = c("B12" = "#2563EB", "B13" = "#F59E0B")) +
+  labs(
+    title = "Vergleich der Duplikaterkennungs-Algorithmen",
+    subtitle = "Anzahl erkannter Duplikate je Methode, Titelabgleich",
+    x = NULL, y = "Erkannte Duplikate", fill = NULL
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(face = "bold"),
+    legend.position = "top"
+  )
+```
+
+## Ueberlappung B12 vs. B13
+
+```{r}
+# Ueberlappungskoeffizient (Szymkiewicz-Simpson: gemeinsame Titel / Groesse der
+# kleineren Menge) je Quelle sowie fuer den kombinierten, deduplizierten
+# Gesamtdatensatz. Im Gegensatz zu Jaccard (.../Vereinigungsmenge) wird der Wert
+# hier nicht durch die groessere Menge verwaesert, wenn B12 und B13 sehr
+# unterschiedlich groß sind. Unscharfer Titelabgleich wie beim Dedup oben
+# (Jaro-Winkler, Schwelle 0.9).
+compute_overlap <- function(titles_a, titles_b, threshold = 0.9) {
+  a <- str_squish(str_to_lower(titles_a))
+  b <- str_squish(str_to_lower(titles_b))
+  a <- a[!is.na(a) & a != ""]
+  b <- b[!is.na(b) & b != ""]
+
+  matched <- logical(length(a))
+  for (i in seq_along(a)) {
+    sims <- stringdist::stringsim(a[i], b, method = "jw")
+    matched[i] <- length(sims) > 0 && max(sims, na.rm = TRUE) >= threshold
+  }
+
+  n_overlap <- sum(matched)
+  n_min <- min(length(a), length(b))
+  tibble(
+    n_b12 = length(a),
+    n_b13 = length(b),
+    n_overlap = n_overlap,
+    overlap_pct = if (n_min > 0) 100 * n_overlap / n_min else NA_real_
+  )
+}
+
+sources <- sort(unique(c(papers_combined_b12$source, papers_combined_b13$source)))
+
+overlap_rows <- vector("list", length(sources) + 1)
+for (i in seq_along(sources)) {
+  src <- sources[i]
+  titles_b12 <- papers_combined_b12$title[papers_combined_b12$source == src]
+  titles_b13 <- papers_combined_b13$title[papers_combined_b13$source == src]
+  overlap_rows[[i]] <- compute_overlap(titles_b12, titles_b13) |> mutate(category = src, .before = 1)
+}
+
+overlap_rows[[length(sources) + 1]] <- compute_overlap(papers_b12_dedup$title, papers_b13_dedup$title) |>
+  mutate(category = "kombiniert (dedupliziert)", .before = 1)
+
+overlap_summary <- bind_rows(overlap_rows)
+overlap_summary
+
+overlap_plot_data <- overlap_summary |>
+  mutate(category = fct_reorder(category, overlap_pct))
+
+ggplot(overlap_plot_data, aes(x = category, y = overlap_pct)) +
+  geom_col(fill = "#2563EB", width = 0.65) +
+  geom_text(aes(label = sprintf("%.1f%%", overlap_pct)), hjust = -0.15, size = 3.5, color = "#1F2937") +
+  coord_flip(clip = "off") +
+  scale_y_continuous(limits = c(0, max(overlap_plot_data$overlap_pct, na.rm = TRUE) * 1.15), expand = c(0, 0)) +
+  labs(
+    title = "Überlappung zwischen B12- und B13-Suche",
+    subtitle = "Anteil gemeinsamer Titel je Quelle sowie im deduplizierten Gesamtdatensatz",
+    x = NULL, y = "Überlappung (%)"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(face = "bold")
+  )
+```
