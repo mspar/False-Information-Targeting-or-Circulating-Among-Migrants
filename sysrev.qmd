@@ -2,21 +2,89 @@
 title: "SysRev"
 format: html
 editor: source
-editor_options: 
+editor_options:
   chunk_output_type: console
 ---
 
-## Hilfsfunktionen (Einlesen, Standardisieren, Dedup)
+## What this script does
+
+This script prepares the literature search results of a systematic review on
+migration and disinformation for screening. It takes the raw files exported
+from six literature databases and turns them into one clean list of papers, in
+which every paper appears only once.
+
+The steps, in the order in which they run:
+
+1.  **Read** the export files of the six databases (EBSCO, FIS, TecFinder,
+    PSYNDEX, Web of Science, Scopus) from the folder `papers/`.
+2.  **Standardise**: every database names its columns differently. All exports
+    are brought into the same table layout (title, authors, abstract, DOI,
+    year, journal, ...).
+3.  **Clean** the text (fix encoding artefacts, remove placeholder abstracts,
+    drop empty rows).
+4.  **Deduplicate**: find records that describe the same paper and merge them
+    into one record that keeps as much information as possible.
+5.  **Exclude by document type**: remove editorials, letters, book reviews and
+    similar items that are not research contributions.
+6.  **Remove incomplete records**: drop what has no title or no abstract.
+7.  **Export** the result as a CSV file (complete version) and as a RIS file
+    (for import into the screening tool Covidence).
+
+Everything after step 7 is quality control. Those sections only look at the
+data and report on it; they do not change the result:
+
+-   Does the deduplication lose any abstracts?
+-   Where are abstracts missing, before and after deduplication?
+-   Do identical abstract texts occur more than once (a sign of placeholders)?
+-   How does the deduplication method compare with simpler alternatives?
+-   An automated test suite that checks each step of the pipeline.
+
+### Known limitation of the deduplication
+
+The deduplication is deliberately cautious: two records with the same title but
+*different* DOIs are treated as different papers. This protects against merging
+unrelated works that share a generic title (such as "Introduction"). The price
+is that a small number of true duplicates stay in the data when one database
+lists a mistyped DOI or when a paper has two valid DOIs. After import, Covidence
+flagged 17 such pairs. Covidence resolved these conflicts.
+
+## Step 0: Building blocks (helper functions)
+
+This section defines the functions used in the rest of the script. Nothing is
+read or changed here yet. Each function has a comment that says what it does
+and why it is needed.
 
 ```{r}
+# Load the packages used throughout: tidyverse (data handling and plots) and
+# synthesisr (reading reference files, merging duplicates).
 library(tidyverse)
 library(synthesisr)
 
-# Alle Hilfsfunktionen unten verwenden bewusst for-Schleifen statt map-artiger
-# Funktionen (purrr::map_*, sapply/lapply/vapply).
+# Stop with a clear message if a package this script relies on is not installed
+# (some are not loaded as a whole but used for single functions further down).
+required_packages <- c("tidyverse", "synthesisr", "here", "readxl", "stringdist", "stringi", "xml2")
+missing_packages <- character(0)
+for (pkg in required_packages) {
+  if (!requireNamespace(pkg, quietly = TRUE)) missing_packages <- c(missing_packages, pkg)
+}
+if (length(missing_packages) > 0) {
+  stop("Please install these packages first: ", paste(missing_packages, collapse = ", "))
+}
 
-# Wandelt Listen-Spalten (z.B. bei RIS-Feldern mit Mehrfachwerten wie AU/KW) in
-# einfache Zeichenketten um, mit ";" getrennt.
+# Setting for reading CSV files: read every column as text. Without it, R
+# guesses each column's type from the first 1000 rows; a column that looks
+# numeric (or is empty) there but holds text further down, such as a volume
+# "Suppl. 2" or an article number "e70239", would silently lose those values.
+all_text <- cols(.default = col_character())
+
+# Style note: all helper functions below deliberately use plain for-loops
+# instead of map-type functions (purrr::map_*, sapply/lapply/vapply).
+
+# ---- Reading files -----------------------------------------------------------
+
+# Some fields can hold several values per record (e.g. several authors or
+# keywords in a RIS file). R then stores them as a "list column". This function
+# turns such a column into ordinary text, joining the values with "; ".
 flatten_col <- function(x) {
   if (!is.list(x)) return(as.character(x))
   out <- character(length(x))
@@ -26,11 +94,11 @@ flatten_col <- function(x) {
   out
 }
 
-# Wandelt alle Listen-Spalten eines Data Frames in Zeichenketten um. Noetig, bevor
-# mehrere RIS-Dateien zusammengefuehrt werden: ob ein Feld (z.B. "language") als
-# Liste oder einfacher Vektor eingelesen wird, haengt davon ab, ob es in der
-# jeweiligen Datei bei irgendeinem Datensatz mehrfach vorkommt - das kann zwischen
-# Dateien unterschiedlich sein und bind_rows() sonst zum Absturz bringen.
+# Applies flatten_col() to every list column of a table. Needed before several
+# RIS files are stacked: whether a field (e.g. "language") is read as a list or
+# as plain text depends on whether it occurs more than once in any record of
+# that particular file. This can differ between files, and stacking tables with
+# different column types would stop with an error.
 flatten_list_columns <- function(df) {
   for (col in names(df)) {
     if (is.list(df[[col]])) {
@@ -40,12 +108,14 @@ flatten_list_columns <- function(df) {
   df
 }
 
-# Repariert RIS-Dateien, bei denen ein Datensatz zwei TY-Tags direkt hintereinander
-# hat (z.B. "TY - BOOK" gefolgt von "TY - THES" ohne dazwischenliegendes ER) -
-# dadurch verzaehlt sich synthesisr beim Zuordnen von Start-/End-Tags. Betrifft
-# u.a. PSYNDEX_B12 (identisch zum frueheren Problem bei LIVIVO.ris). Bei sauberen
-# Dateien ohne dieses Problem passiert nichts (no-op), daher gefahrlos ueberall
-# einsetzbar.
+# Reads a RIS file, repairing one known defect first. In a RIS file every record
+# starts with a "TY" line and ends with an "ER" line. Some records carry two TY
+# lines in a row (e.g. "TY - BOOK" followed by "TY - THES"), which makes the
+# reader miscount where records begin and end. This currently affects the
+# PSYNDEX export (49 TY lines but 48 ER lines).
+# Steps: read the file as plain lines, drop a TY line that is directly followed
+# by another TY line, save the result to a temporary file, read that file.
+# Files without the defect are left unchanged, so this is safe to use for all.
 read_ris_repaired <- function(path) {
   lines <- readLines(path, encoding = "UTF-8")
   is_duplicate_ty <- startsWith(lines, "TY  - ") &
@@ -57,9 +127,9 @@ read_ris_repaired <- function(path) {
   synthesisr::read_refs(tmp)
 }
 
-# Liest mehrere Dateien mit gleichem Schema ein und haengt sie aneinander.
-# read_fun ist die Einlesefunktion fuer einen einzelnen Dateipfad (z.B. read_csv,
-# readxl::read_xls, synthesisr::read_refs).
+# Reads several files of the same kind and stacks them into one table.
+# read_fun is the function that reads a single file (e.g. read_csv,
+# readxl::read_xls, read_ris_repaired).
 read_multi <- function(files, read_fun, ...) {
   result <- NULL
   for (f in files) {
@@ -73,8 +143,9 @@ read_multi <- function(files, read_fun, ...) {
   result
 }
 
-# Gibt den Namen der ersten vorhandenen Spalte aus einer Liste von Kandidaten
-# zurueck (z.B. weil verschiedene RIS-Dialekte AU oder A1 fuer Autoren nutzen).
+# Returns the name of the first column from a list of candidate names that
+# actually exists in the table (needed because the same field can be named
+# differently, e.g. AU or A1 for authors).
 pick_col <- function(df, candidates) {
   if (is.null(candidates)) return(NULL)
   for (cand in candidates) {
@@ -83,28 +154,68 @@ pick_col <- function(df, candidates) {
   NULL
 }
 
-# Liest die FIS-Semikolon-CSV robust ein. FIS-Exporte hatten teils eine
-# fuehrende Leerzeile vor der eigentlichen Kopfzeile (BOM-Artefakt), teils
-# nicht -- ein fest codiertes skip = 1 hat deshalb schon einmal die echte
-# Kopfzeile uebersprungen und stattdessen die erste Datenzeile als Header
-# benutzt. Sucht die Zeile mit "FIS_ACN" (Beginn der echten Kopfzeile) und
-# ueberspringt nur bis dahin, unabhaengig davon, ob eine Leerzeile davorsteht.
+# Reads the FIS export (a CSV file with semicolons as separators). FIS files
+# sometimes have an empty line before the header line and sometimes not. Simply
+# skipping the first line therefore once skipped the real header, so that the
+# first record was used as column names and was lost.
+# Steps: look at the first five lines, find the one containing "FIS_ACN" (the
+# first column name of the real header), and start reading from there.
 read_fis_csv <- function(path) {
   raw_lines <- readLines(path, n = 5, encoding = "UTF-8")
   header_line <- which(str_detect(raw_lines, "FIS_ACN"))[1]
   skip_n <- if (!is.na(header_line)) header_line - 1 else 0
-  read_delim(path, delim = ";", quote = '"', skip = skip_n)
+  read_delim(path, delim = ";", quote = '"', skip = skip_n, col_types = all_text)
 }
 
-# Kombiniert mehrere moegliche Quellspalten fuer ein Feld ZEILENWEISE (nicht nur
-# die erste global vorhandene Spalte): wenn mehrere Dateien mit unterschiedlichen
-# RIS-Dialekten zusammengefuehrt werden (z.B. der ID_B12-Ordner mit mehreren
-# TecFinder-Exporten, von denen manche AU und andere A1 fuer Autoren nutzen),
-# koennen am Ende BEIDE Spalten im Data Frame existieren -- jede aber nur fuer
-# die Zeilen aus der jeweiligen Datei befuellt. pick_col() waehlt dann global nur
-# EINE Spalte (die erste vorhandene) und verliert dadurch Daten, die fuer manche
-# Zeilen in der jeweils anderen Spalte stehen. coalesce_cols() nimmt stattdessen
-# pro Zeile den ersten nicht-fehlenden Wert ueber alle Kandidatenspalten hinweg.
+# Reads all Web of Science (WoS) files in a folder. WoS limits how many records
+# can be exported at once, so the export consists of several numbered Excel
+# files, e.g. "WOS_B12_24_09_1_1000.xls" (records 1 to 1000).
+# For each file:
+#  1. read it, treating every column as text (otherwise a column that is
+#     numeric in one file and empty in another could not be stacked);
+#  2. take the record range from the file name and compare the expected number
+#     of records with the number actually read;
+#  3. report the result. A mismatch produces a warning rather than stopping, so
+#     that one problematic file does not prevent reading the others;
+#  4. append the records to the overall table.
+read_wos_xls_folder <- function(folder) {
+  files <- list.files(folder, pattern = "\\.xls$", full.names = TRUE)
+  result <- NULL
+
+  for (f in files) {
+    df <- readxl::read_xls(f, col_types = "text")
+
+    m <- str_match(basename(f), "_(\\d+)_(\\d+)\\.xls$")
+    if (!is.na(m[1, 1])) {
+      range_start <- as.integer(m[1, 2])
+      range_end <- as.integer(m[1, 3])
+      expected_n <- range_end - range_start + 1
+      if (nrow(df) == expected_n) {
+        message(sprintf("%s: %d/%d records read as expected", basename(f), nrow(df), expected_n))
+      } else {
+        warning(sprintf(
+          "%s: expected %d records (range %d-%d according to the file name), but read %d",
+          basename(f), expected_n, range_start, range_end, nrow(df)
+        ))
+      }
+    } else {
+      warning(sprintf("%s: could not read the record range from the file name", basename(f)))
+    }
+
+    result <- if (is.null(result)) df else bind_rows(result, df)
+  }
+  result
+}
+
+# ---- Standardising -----------------------------------------------------------
+
+# Fills one field from several possible source columns, record by record: for
+# each record it takes the first candidate column that has a value.
+# Why record by record: when several files with different naming conventions are
+# stacked (e.g. the TecFinder files, some using AU and others A1 for authors),
+# BOTH columns exist in the stacked table, each filled only for the records of
+# "its" file. Picking just one column for the whole table would lose the values
+# stored in the other one.
 coalesce_cols <- function(df, candidates) {
   if (is.null(candidates)) return(rep(NA_character_, nrow(df)))
   existing <- candidates[candidates %in% names(df)]
@@ -119,14 +230,22 @@ coalesce_cols <- function(df, candidates) {
   out
 }
 
-# Bringt jeden Export auf ein einheitliches Schema: title, authors, abstract, doi,
-# database, doc_type. title_col/author_col/abstract_col/doi_col/database_col/
-# doc_type_col koennen ein einzelner Spaltenname oder ein Vektor von Kandidaten
-# sein (zeilenweise ueber coalesce_cols() kombiniert). Fehlt eine Spalte im
-# Quellexport, wird NA eingesetzt (database wird spaeter, falls NA, auf den
-# Quellennamen zurueckfallen -- siehe fill_database_fallback()).
+# Brings one database export into the common table layout. The result always has
+# the same 13 columns, whatever the database called them:
+#   source      which database the record came from (e.g. "wos")
+#   title, authors, abstract, doi
+#   database    sub-database, where the provider reports one
+#   doc_type    document type as reported by the database
+#   year, journal, volume, issue, start_page, end_page
+# For each field the caller states which column(s) of the export hold it; this
+# may be one name or several candidates (combined via coalesce_cols()). If the
+# export has no such column, the field is left missing (NA).
+# year is cut down to the first four-digit number, because some databases give a
+# full date (EBSCO: "20260701").
 standardize_export <- function(df, source, title_col, author_col, abstract_col = NULL, doi_col = NULL,
-                                database_col = NULL, doc_type_col = NULL) {
+                                database_col = NULL, doc_type_col = NULL, year_col = NULL,
+                                journal_col = NULL, volume_col = NULL, issue_col = NULL,
+                                start_page_col = NULL, end_page_col = NULL) {
   tibble(
     source = source,
     title = coalesce_cols(df, title_col),
@@ -134,52 +253,57 @@ standardize_export <- function(df, source, title_col, author_col, abstract_col =
     abstract = coalesce_cols(df, abstract_col),
     doi = coalesce_cols(df, doi_col),
     database = coalesce_cols(df, database_col),
-    doc_type = coalesce_cols(df, doc_type_col)
+    doc_type = coalesce_cols(df, doc_type_col),
+    year = str_extract(coalesce_cols(df, year_col), "\\d{4}"),
+    journal = coalesce_cols(df, journal_col),
+    volume = coalesce_cols(df, volume_col),
+    issue = coalesce_cols(df, issue_col),
+    start_page = coalesce_cols(df, start_page_col),
+    end_page = coalesce_cols(df, end_page_col)
   )
 }
 
-# Setzt database auf den Quellennamen (source), wo keine feinere Datenbank-
-# Information vorhanden ist (z.B. FIS, OpenAlex, PQ, PSYNDEX, Scopus, wos_email
-# bilden je nur eine "Datenbank" ab; EBSCO und TecFinder liefern dagegen echte
-# Unterdatenbanken).
+# Where no sub-database is known, use the name of the source instead. (FIS,
+# PSYNDEX, Scopus and WoS are each a single database; EBSCO and TecFinder bundle
+# several sub-databases and report which one a record came from.)
 fill_database_fallback <- function(df) {
   df |> mutate(database = if_else(is.na(database) | database == "", source, database))
 }
 
-# Manche Quellen tragen statt eines echten Abstracts einen festen Platzhaltertext
-# ein (z.B. "[No abstract available]"), der bisher faelschlich als "Abstract
-# vorhanden" zaehlte, weil das Feld nicht leer ist. Diese Liste wird bei Bedarf
-# um weitere identifizierte Platzhalter ergaenzt (siehe "Wiederkehrende
-# Abstract-Texte"-Abschnitt weiter unten im Skript).
+# ---- Cleaning ----------------------------------------------------------------
+
+# Some databases write a fixed placeholder text instead of leaving the abstract
+# empty (e.g. "[No abstract available]"). Such a record would wrongly count as
+# "has an abstract". The placeholders listed here are replaced by a missing
+# value. Extend the list when further placeholders are identified (see the
+# section "Recurring abstract texts" further down).
 known_placeholder_abstracts <- c("[No abstract available]")
 
 clean_placeholder_abstracts <- function(df) {
   df |> mutate(abstract = if_else(abstract %in% known_placeholder_abstracts, NA_character_, abstract))
 }
 
-# Entfernt Datensaetze ohne Titel (title == NA oder leer), bevor sie in den
-# Dedup-Schritt gelangen -- z.B. leere/fehlerhafte Zeilen aus manchen CSV-
-# Exporten (insbesondere bei FIS beobachtet, vermutlich durch eingebettete
-# Zeilenumbrueche in Anfuehrungszeichen-Feldern, die den Zeilenumbruch der Datei
-# durcheinanderbringen). Ohne Titel kann find_duplicates() ohnehin nicht sinnvoll
-# clustern, und ein leerer Datensatz haette auch keine verwertbaren Autoren/
-# Abstract/DOI. Gibt zur Kontrolle eine Meldung mit der Anzahl entfernter
-# Datensaetze je Quelle aus.
-drop_empty_records <- function(df, block_label) {
+# Removes records without a title before deduplication. Such rows are empty or
+# broken lines of an export (seen mainly in FIS, probably caused by line breaks
+# inside a text field). Without a title a record can neither be compared with
+# others nor screened. For transparency, the number of removed records per
+# source is printed.
+drop_empty_records <- function(df) {
   is_empty <- is.na(df$title) | df$title == ""
   if (any(is_empty)) {
     dropped_by_source <- df[is_empty, ] |> count(source, sort = TRUE)
     for (i in seq_len(nrow(dropped_by_source))) {
-      message(sprintf("%s: %d Datensaetze ohne Titel entfernt (Quelle: %s)",
-                       block_label, dropped_by_source$n[i], dropped_by_source$source[i]))
+      message(sprintf("%d records without a title removed (source: %s)",
+                       dropped_by_source$n[i], dropped_by_source$source[i]))
     }
   }
   df[!is_empty, ]
 }
 
-# PSYNDEX (RIS) legt die DOI nicht in ein eigenes Feld, sondern vermischt sie im
-# Mehrfachfeld M1 mit Seitenzahl/Sprachcode etc. Diese Funktion extrahiert aus
-# jeder M1-Werteliste den ersten Eintrag, der wie eine DOI aussieht ("10....").
+# PSYNDEX does not store the DOI in a field of its own. It sits in the
+# multi-value field M1, mixed with page numbers, language codes etc. For each
+# record this function returns the first M1 value that looks like a DOI (i.e.
+# starts with "10."), or a missing value if there is none.
 extract_doi_from_m1 <- function(df) {
   if (!"M1" %in% names(df)) {
     return(rep(NA_character_, nrow(df)))
@@ -198,10 +322,10 @@ extract_doi_from_m1 <- function(df) {
   out
 }
 
-# Extrahiert aus einem RIS-Feld mit Praefix (z.B. TecFinders M3 "Datenbank: TEMA...")
-# den eigentlichen Wert nach dem Praefix. Robust gegenueber Listen- und
-# Zeichenketten-Spalten (je nachdem, ob die Datei einzeln oder ueber read_multi
-# eingelesen wurde).
+# TecFinder stores some information with a label in front, e.g. the field M3
+# contains "Datenbank: TEMA ..." (German for "database"). This function finds
+# the value that starts with the given label and returns the text after it.
+# It works whether the field was read as a list or as plain text.
 extract_tagged_value <- function(df, tag, prefix_pattern) {
   if (!(tag %in% names(df))) {
     return(rep(NA_character_, nrow(df)))
@@ -217,16 +341,14 @@ extract_tagged_value <- function(df, tag, prefix_pattern) {
   out
 }
 
-# PSYNDEX's N1-Feld vermischt den Dokumenttyp (kurze Grosschreibungs-Codes wie
-# "ARTIKEL", "MONO", "MONO ; DISS") mit frei formuliertem Text (z.B. Hinweise zur
-# Originalausgabe). Heuristik: der erste Wert, der ausschliesslich aus
-# Grossbuchstaben/Leerzeichen/Semikolons besteht, wird als Dokumenttyp gewertet -
-# freier Text enthaelt fast immer Kleinbuchstaben oder Satzzeichen.
-# WICHTIG: synthesisr mappt den RIS-Tag N1 beim Einlesen auf eine Spalte namens
-# "notes", nicht auf "N1" (siehe z.B. colnames() eines frueher eingelesenen RIS-
-# Datensatzes) -- die Spalte hiess deshalb bisher nie "N1" und die Funktion gab
-# faelschlich immer NA zurueck. "N1" bleibt als Fallback fuer den Fall, dass eine
-# andere synthesisr-Version/ein anderer Parse-Pfad den Rohnamen doch beibehaelt.
+# PSYNDEX stores the document type in its notes field (RIS tag N1), mixed with
+# free-text remarks. The type is a short code in capital letters ("ARTIKEL",
+# "MONO", "MONO ; DISS"), whereas free text almost always contains lower-case
+# letters or punctuation. Rule used here: the first value that consists only of
+# capital letters, spaces and semicolons is taken as the document type.
+# Note: when reading the file, synthesisr renames the tag N1 to a column called
+# "notes". "N1" is kept as a second candidate in case another version of the
+# package keeps the original name.
 extract_psyndex_doctype <- function(df) {
   tag_col <- pick_col(df, c("notes", "N1"))
   if (is.null(tag_col)) {
@@ -242,324 +364,670 @@ extract_psyndex_doctype <- function(df) {
   out
 }
 
-dedup_by_title <- function(df, title_col = "title") {
-  matches <- find_duplicates(df[[title_col]], method = "string_osa", rm_punctuation = T, to_lower = T)
-  extract_unique_references(df, matches = matches)
+# Converts HTML codes into the characters they stand for, e.g. "&apos;" into an
+# apostrophe, "&quot;" into a quotation mark, "&#287;" into "ğ". FIS delivers
+# some titles and abstracts encoded this way; they then no longer match the
+# clean version of the same title from another database, and duplicates would be
+# missed.
+# Only the codes themselves are replaced. The rest of the text is not
+# interpreted, so that characters such as "<" in an abstract ("p < .05") stay
+# untouched.
+decode_html_entities <- function(x) {
+  entity_pattern <- "&(#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z]{2,8});"
+  basic <- c(apos = "'", quot = "\"", lt = "<", gt = ">", nbsp = " ", amp = "&")
+
+  # Up to three passes, because FIS sometimes encodes twice: "&amp;quot;" first
+  # becomes "&quot;" and only then a quotation mark.
+  for (pass in 1:3) {
+    # Collect every distinct code that occurs anywhere in the texts
+    tokens <- unique(unlist(str_extract_all(x[!is.na(x)], entity_pattern)))
+    if (length(tokens) == 0) break
+    # Handle "&amp;" last, so that codes created by decoding it are resolved
+    # completely in the next pass
+    tokens <- c(setdiff(tokens, "&amp;"), intersect(tokens, "&amp;"))
+
+    changed <- FALSE
+    for (tok in tokens) {
+      # Work out which character the code stands for: a hexadecimal number
+      # ("&#x11F;"), a decimal number ("&#287;"), one of the common names listed
+      # above, or any other named code (looked up with the xml2 package)
+      name <- str_sub(tok, 2, -2)
+      decoded <- if (str_detect(name, "^#[xX]")) {
+        intToUtf8(strtoi(str_sub(name, 3), 16L))
+      } else if (str_starts(name, "#")) {
+        intToUtf8(as.integer(str_sub(name, 2)))
+      } else if (name %in% names(basic)) {
+        basic[[name]]
+      } else {
+        tryCatch(xml2::xml_text(xml2::read_html(paste0("<p>", tok, "</p>"))), error = function(e) tok)
+      }
+      # Replace the code everywhere it occurs
+      if (!is.na(decoded) && decoded != "" && decoded != tok) {
+        x <- str_replace_all(x, fixed(tok), decoded)
+        changed <- TRUE
+      }
+    }
+    # Nothing could be resolved (e.g. "&Co;" is not a real code): stop
+    if (!changed) break
+  }
+  x
 }
 
-# Web of Science Exporte per E-Mail (Plain-Text-Tag-Format wie sonst als Datei,
-# aber aus Outlook kopiert). synthesisr::read_refs() kommt mit den Mehrzeilen-
-# Feldern (AU/AF ueber mehrere Zeilen ohne wiederholten Tag) nicht sauber klar,
-# deshalb wird hier direkt tag-basiert geparst. Fuer Autoren wird bewusst nicht
-# versucht, die Kurzform (AU) mit der Langform (AF) zeilenweise zu verknuepfen
-# (fehleranfaellig, falls beide Bloecke nicht exakt gleich viele Zeilen haben);
-# stattdessen wird nur AU verwendet, in der Reihenfolge, in der die Zeilen im
-# Dokument stehen. Gibt direkt das Zielschema (title/authors/abstract/doi) zurueck.
-parse_wos_plaintext <- function(path) {
-  raw <- readLines(path, encoding = "UTF-8")
-  fn_line <- which(str_starts(raw, "FN"))[1]
-  lines <- raw[fn_line:length(raw)]
-  lines <- lines[!str_detect(lines, "^_+$")]
-  lines <- lines[nzchar(str_trim(lines))]
+# Cleans the text columns of the combined table:
+#  * title, authors, abstract, journal: decode HTML codes (see above);
+#  * all text columns: collapse repeated spaces and line breaks into single
+#    spaces and trim the ends;
+#  * turn empty text ("") into a proper missing value. Some exports deliver ""
+#    instead of leaving a field empty, which would otherwise count as "present"
+#    in some checks and as "missing" in others.
+clean_text_fields <- function(df) {
+  df |> mutate(
+    title = na_if(str_squish(decode_html_entities(title)), ""),
+    authors = na_if(str_squish(decode_html_entities(authors)), ""),
+    abstract = na_if(str_squish(decode_html_entities(abstract)), ""),
+    doc_type = na_if(str_squish(doc_type), ""),
+    journal = na_if(str_squish(decode_html_entities(journal)), ""),
+    volume = na_if(str_squish(volume), ""),
+    issue = na_if(str_squish(issue), ""),
+    start_page = na_if(str_squish(start_page), ""),
+    end_page = na_if(str_squish(end_page), "")
+  )
+}
 
-  records <- list()
-  current <- list()
-  current_tag <- NULL
+# ---- Deduplication -----------------------------------------------------------
 
-  for (line in lines) {
-    if (str_detect(line, "^(FN|VR)[ \t]")) next # Kopfzeilen ueberspringen
-    if (str_detect(line, "^EF([ \t].*)?$")) break # "End of File"-Fusszeile: Rest ignorieren
+# Brings a DOI into one standard form so that different spellings of the same
+# DOI compare as equal: lower case, without the "https://doi.org/" prefix.
+# A field holding several DOIs (FIS: "10.x; 10.y") is split into its parts.
+# Returns all DOIs found in the field; none if the field is empty.
+#
+# The field is split only where a semicolon or space is followed by the start of
+# another DOI ("10."). A semicolon can be part of a DOI: older Wiley DOIs end in
+# "...3.0.CO;2-P", and splitting there would cut the DOI short. Stray spaces
+# inside a DOI (WoS: "10.15826 / izv2.2022...") are removed.
+normalize_doi <- function(x) {
+  if (is.na(x) || x == "") return(character(0))
+  doi_prefix <- "(https?://(dx\\.)?doi\\.org/|doi:\\s*)"
+  parts <- str_split(str_to_lower(x), paste0("[;\\s]+(?=", doi_prefix, "?10\\.)"))[[1]]
+  parts <- str_remove(parts, paste0("^", doi_prefix))
+  parts <- str_remove_all(parts, "\\s+")
+  unique(parts[str_starts(parts, "10\\.")])
+}
 
-    if (str_detect(line, "^ER([ \t].*)?$")) {
-      if (length(current) > 0) records[[length(records) + 1]] <- current
-      current <- list()
-      current_tag <- NULL
-      next
-    }
+# Builds the comparison key for a title: accented and special letters are
+# replaced by plain ones ("Martí" becomes "Marti"), everything is put in lower
+# case, punctuation is removed and spacing is unified. Two titles count as "the
+# same title" only if their keys are IDENTICAL. Differences in capitalisation,
+# punctuation or accents therefore do not matter; any other difference does.
+title_key <- function(x) {
+  x <- stringi::stri_trans_general(x, "Latin-ASCII")
+  x <- str_replace_all(str_to_lower(x), "[[:punct:]]", "")
+  str_squish(x)
+}
 
-    m <- str_match(line, "^([A-Z0-9]{2})[ \t]+(.*)$")
-    if (!is.na(m[1, 1])) {
-      tag <- m[1, 2]
-      val <- str_trim(m[1, 3])
-      current[[tag]] <- c(current[[tag]], val)
-      current_tag <- tag
-    } else if (!is.null(current_tag)) {
-      # Fortsetzungszeile ohne eigenen Tag (typisch fuer AU/AF/DE/C1 etc.)
-      current[[current_tag]] <- c(current[[current_tag]], str_trim(line))
+# Used only in rule 3 of the deduplication (see below): are two titles that
+# share a DOI close enough to be the same paper? Yes if
+#  * the shorter title is completely contained in the longer one (Scopus writes
+#    "English title; [original title]"; or one database omits the subtitle), or
+#  * the two titles are at least 85 % similar relative to their length.
+titles_similar <- function(a, b, threshold = 0.85) {
+  shorter <- if (nchar(a) <= nchar(b)) a else b
+  longer <- if (nchar(a) <= nchar(b)) b else a
+  if (nchar(shorter) >= 20 && str_detect(longer, fixed(shorter))) return(TRUE)
+  stringdist::stringsim(a, b, method = "osa") >= threshold
+}
+
+# Decides which records describe the same paper. It returns, for every record,
+# the number of the cluster (= group of duplicates) it belongs to.
+#
+# Guiding principle: when in doubt, do NOT merge. A duplicate that slips through
+# costs a minute of screening; a wrong merge silently removes a paper.
+#
+# Rules:
+#  1. Same title AND a shared DOI                          -> same paper, merge
+#  2. Same title, and the group has at most ONE DOI        -> same paper, merge
+#     Same title, but several different DOIs ("DOI veto")  -> keep apart, one
+#     cluster per DOI. Records without a DOI then stay on their own, because it
+#     is impossible to tell which of the papers they belong to.
+#  3. Same DOI                                             -> same paper, merge,
+#     even if the titles differ (translated title, missing subtitle).
+#     EXCEPTION: one and the same database lists the DOI under different titles.
+#     A database does not list the same item twice under different names; this
+#     is the pattern "a book and one of its chapters, both carrying the DOI of
+#     the book". Such records are merged only if their titles are similar;
+#     otherwise they stay apart and are listed for manual review.
+#
+# Background: an earlier version used synthesisr::find_duplicates() with fuzzy
+# title matching ("string_osa"). That method allows up to 5 character changes
+# regardless of title length and so merged entirely different short titles
+# ("Fraud." + "Rumor." + "Mold"). Matching on the title alone also merges
+# different works that share a title (nine different "Introduction" chapters, a
+# book and its reviews). Because merged records are afterwards combined column
+# by column, this produced mixed records and the other papers were lost.
+#
+# Returns two things:
+#   $matches  the cluster number of every record
+#   $review   the cases held back under the exception to rule 3
+dedup_title_doi <- function(df, sim_threshold = 0.85) {
+  n <- nrow(df)
+  # Preparation: comparison key of every title
+  keys <- title_key(df$title)
+
+  # Preparation: the standardised DOI(s) of every record, and a long table with
+  # one row per (record, DOI) pair
+  doi_list <- vector("list", n)
+  for (i in seq_len(n)) {
+    doi_list[[i]] <- normalize_doi(df$doi[i])
+  }
+  has_doi <- lengths(doi_list) > 0
+  doi_long <- tibble(row = rep(seq_len(n), lengths(doi_list)), doi = as.character(unlist(doi_list)))
+  doi_long$key <- keys[doi_long$row]
+
+  # Bookkeeping of the clusters ("union-find"). At the start every record is its
+  # own cluster. parent[i] points to another record of the same cluster;
+  # following these pointers leads to the cluster's representative.
+  # find_root(i) returns the representative of record i.
+  # unite(a, b) merges the clusters of records a and b.
+  parent <- seq_len(n)
+  find_root <- function(i) {
+    while (parent[i] != i) i <- parent[i]
+    i
+  }
+  unite <- function(a, b) {
+    ra <- find_root(a)
+    rb <- find_root(b)
+    if (ra != rb) parent[max(ra, rb)] <<- min(ra, rb)
+  }
+
+  # Rule 1: group the records by (title key, DOI) and merge each group
+  key_doi_groups <- split(doi_long$row, paste(doi_long$key, doi_long$doi, sep = "\u001f"))
+  for (rows in key_doi_groups) {
+    if (length(rows) < 2) next
+    for (j in rows[-1]) unite(rows[1], j)
+  }
+
+  # Rule 2: group the records by title key alone
+  n_ambiguous <- 0
+  title_groups <- split(seq_len(n), keys)
+  for (rows in title_groups) {
+    if (length(rows) < 2 || keys[rows[1]] == "") next
+    with_doi <- rows[has_doi[rows]]
+    without_doi <- rows[!has_doi[rows]]
+
+    # How many different clusters do the records WITH a DOI already form?
+    roots <- integer(0)
+    for (r in with_doi) roots <- c(roots, find_root(r))
+    roots <- unique(roots)
+
+    if (length(roots) == 0) {
+      # nobody has a DOI: merge all records with this title
+      for (j in rows[-1]) unite(rows[1], j)
+    } else if (length(roots) == 1) {
+      # exactly one paper with a DOI: the records without a DOI belong to it
+      for (j in without_doi) unite(roots[1], j)
+    } else {
+      # several different DOIs (DOI veto): records without a DOI stay single
+      n_ambiguous <- n_ambiguous + length(without_doi)
     }
   }
-  if (length(current) > 0) records[[length(records) + 1]] <- current
+  # Number of clusters after rules 1 and 2 (for the progress message only)
+  n_after_title <- 0
+  for (i in seq_len(n)) if (find_root(i) == i) n_after_title <- n_after_title + 1
 
-  out_rows <- vector("list", length(records))
-  for (i in seq_along(records)) {
-    r <- records[[i]]
-    out_rows[[i]] <- tibble(
-      authors = if (!is.null(r$AU)) paste(r$AU, collapse = "; ") else NA_character_,
-      title = if (!is.null(r$TI)) paste(r$TI, collapse = " ") else NA_character_,
-      abstract = if (!is.null(r$AB)) paste(r$AB, collapse = " ") else NA_character_,
-      doi = if (!is.null(r$DI)) r$DI[1] else NA_character_,
-      doc_type = if (!is.null(r$DT)) paste(r$DT, collapse = "; ") else NA_character_
+  # Rule 3: group the records by DOI
+  review_dois <- character(0)
+  doi_groups <- split(doi_long$row, doi_long$doi)
+  for (d in names(doi_groups)) {
+    rows <- unique(doi_groups[[d]])
+    if (length(rows) < 2) next
+
+    # Does ONE database list this DOI under different titles (book + chapter)?
+    same_source_conflict <- FALSE
+    for (s in unique(df$source[rows])) {
+      if (length(unique(keys[rows[df$source[rows] == s]])) > 1) same_source_conflict <- TRUE
+    }
+
+    if (!same_source_conflict) {
+      # Normal case: same DOI = same paper, even with a translated title
+      for (j in rows[-1]) unite(rows[1], j)
+    } else {
+      # Cautious case: compare every pair and merge only similar titles
+      for (a in seq_len(length(rows) - 1)) {
+        for (b in (a + 1):length(rows)) {
+          if (find_root(rows[a]) != find_root(rows[b]) &&
+              titles_similar(keys[rows[a]], keys[rows[b]], sim_threshold)) {
+            unite(rows[a], rows[b])
+          }
+        }
+      }
+    }
+
+    # If this DOI is still spread over several clusters, note it for review
+    roots <- integer(0)
+    for (r in rows) roots <- c(roots, find_root(r))
+    if (length(unique(roots)) > 1) review_dois <- c(review_dois, d)
+  }
+
+  # Turn the bookkeeping into cluster numbers 1, 2, 3, ... in the order in which
+  # the clusters first appear in the table
+  roots <- integer(n)
+  for (i in seq_len(n)) roots[i] <- find_root(i)
+  matches <- match(roots, unique(roots))
+
+  # Table of the cases held back under the exception to rule 3
+  review <- doi_long |>
+    filter(doi %in% review_dois) |>
+    mutate(cluster = matches[row], source = df$source[row], title = df$title[row]) |>
+    distinct(doi, cluster, source, title) |>
+    arrange(doi, cluster)
+
+  message(sprintf("Dedup: %d records -> %d after title rules and DOI veto -> %d after DOI rule",
+                   n, n_after_title, length(unique(matches))))
+  message(sprintf("  %d records without a DOI stayed single (same title, several DOIs)", n_ambiguous))
+  message(sprintf("  %d DOIs not merged (one database lists them under different titles) -> doi_review_cases",
+                   length(review_dois)))
+
+  list(matches = matches, review = review)
+}
+
+# After the clusters are known, synthesisr::extract_unique_references() combines
+# the records of each cluster into one. It does so column by column and keeps
+# the LONGEST value. That is sensible for title, authors and abstract (the
+# longest version is the most complete), but not for three columns:
+#  * source:   "id_tecfinder" would beat every other name, "scopus" beats "wos"
+#  * doc_type: "Editorial Material" would beat "Article"
+#  * doi:      the spelling with "https://..." would beat the bare DOI
+# This function therefore recomputes these columns from ALL records of a
+# cluster:
+#   source     every database the paper was found in, joined with " + "
+#   n_sources  the number of those databases
+#   doc_type   every document type reported, joined with " | "
+#   doi        every DOI as a clickable link ("https://doi.org/..."), several
+#              joined with "; "
+# The result has one row per cluster, in the same order as the merged table.
+cluster_fields <- function(combined_df, matches) {
+  # Row numbers of the records in each cluster. split() orders the clusters by
+  # ascending number, which is the order extract_unique_references() uses too.
+  cluster_rows <- split(seq_len(nrow(combined_df)), matches)
+  n <- length(cluster_rows)
+  source_all <- character(n)
+  n_sources <- integer(n)
+  doc_type_all <- character(n)
+  doi_links <- character(n)
+
+  for (i in seq_len(n)) {
+    idx <- cluster_rows[[i]]
+
+    # all databases of this cluster, without repetitions, in alphabetical order
+    srcs <- sort(unique(combined_df$source[idx]))
+    source_all[i] <- paste(srcs, collapse = " + ")
+    n_sources[i] <- length(srcs)
+
+    # all document types reported for this cluster (ignoring missing ones)
+    types <- combined_df$doc_type[idx]
+    types <- sort(unique(types[!is.na(types) & types != ""]))
+    doc_type_all[i] <- if (length(types) > 0) paste(types, collapse = " | ") else NA_character_
+
+    # all DOIs of this cluster in standard form, turned into links
+    dois <- character(0)
+    for (j in idx) dois <- c(dois, normalize_doi(combined_df$doi[j]))
+    dois <- unique(dois)
+    doi_links[i] <- if (length(dois) > 0) paste0("https://doi.org/", dois, collapse = "; ") else NA_character_
+  }
+
+  tibble(source = source_all, n_sources = n_sources, doc_type = doc_type_all, doi = doi_links)
+}
+
+# ---- Export ------------------------------------------------------------------
+
+# Writes a table of papers as a RIS file for import into Covidence. (Covidence
+# accepts RIS, EndNote XML and PubMed files, but not CSV.) RIS is a plain text
+# format with one "TAG  - value" line per piece of information; every record
+# starts with a TY line and ends with an ER line.
+#
+# The file is written by hand rather than with synthesisr::write_refs(), so that
+# it is explicit which tag carries which content:
+#   TY  record type (always "JOUR"; Covidence does not use it for screening)
+#   ID, AN  the record_id of this pipeline (AN = accession number)
+#   TI  title            AU  one line per author      PY  year
+#   T2  journal/source   VL  volume    IS  issue      SP/EP  first/last page
+#   AB  abstract         DO  the DOI without "https://doi.org/"
+#   UR  all DOI links    DB  databases the paper was found in
+#   N1  note listing sources, sub-database and document type
+#
+# Covidence keeps only the standard bibliographic fields; DB and N1 may be
+# dropped on import. So that nothing is lost, record_id is written to ID and AN:
+# with it, an export from Covidence can later be linked back to the file
+# papers_final_*.csv, which contains all columns.
+write_ris_covidence <- function(df, path) {
+  # Small helper: builds the line(s) for one tag and skips missing values
+  ris_line <- function(tag, value) {
+    value <- str_squish(as.character(value))
+    value <- value[!is.na(value) & value != ""]
+    if (length(value) == 0) return(character(0))
+    paste0(tag, "  - ", value)
+  }
+
+  records <- vector("list", nrow(df))
+  for (i in seq_len(nrow(df))) {
+    # split the author text at ";" and the DOI links at "; " into single
+    # entries (the links are joined with "; " in cluster_fields(); a semicolon
+    # without a following space can be part of a DOI)
+    authors <- str_split(df$authors[i], ";")[[1]]
+    links <- str_split(df$doi[i], "; ")[[1]]
+    links <- str_squish(links[!is.na(links)])
+    bare_doi <- str_remove(links, "^https?://(dx[.])?doi[.]org/")
+
+    note <- paste0("Sources: ", df$source[i],
+                   " | Database: ", df$database[i],
+                   " | Document type: ", coalesce(df$doc_type[i], "unknown"))
+
+    # the lines of this record, in order
+    records[[i]] <- c(
+      "TY  - JOUR",
+      ris_line("ID", df$record_id[i]),
+      ris_line("AN", df$record_id[i]),
+      ris_line("TI", df$title[i]),
+      ris_line("AU", authors),
+      ris_line("PY", df$year[i]),
+      ris_line("T2", df$journal[i]),
+      ris_line("VL", df$volume[i]),
+      ris_line("IS", df$issue[i]),
+      ris_line("SP", df$start_page[i]),
+      ris_line("EP", df$end_page[i]),
+      ris_line("AB", df$abstract[i]),
+      ris_line("DO", bare_doi[1]),
+      ris_line("UR", links),
+      ris_line("DB", df$source[i]),
+      ris_line("N1", note),
+      "ER  - ",
+      ""
     )
   }
-  out <- bind_rows(out_rows)
 
-  # Sicherheitsnetz: leere "Datensaetze" ohne Titel/Autoren (z.B. durch eine nicht
-  # erkannte Fusszeile) wieder rauswerfen, statt sie stillschweigend mitzuzaehlen.
-  out |> filter(!is.na(title) | !is.na(authors))
-}
-
-# WoS liefert pro E-Mail-Export offenbar nur eine begrenzte Anzahl Datensaetze,
-# daher liegen mehrere nummerierte Teil-Exporte in einem Ordner (z.B.
-# "..._1_400.txt", "..._401_800.txt", ...). Der Dateiname kodiert den erwarteten
-# Datensatz-Bereich, damit laesst sich pruefen, ob wirklich alle Datensaetze
-# angekommen sind - warnt statt hart abzubrechen, damit ein einzelner
-# problematischer Teil-Export nicht das Einlesen der restlichen verhindert.
-read_wos_email_folder <- function(folder) {
-  files <- list.files(folder, pattern = "\\.txt$", full.names = TRUE)
-  result <- NULL
-  for (f in files) {
-    df <- parse_wos_plaintext(f)
-
-    m <- str_match(basename(f), "_(\\d+)_(\\d+)\\.txt$")
-    if (!is.na(m[1, 1])) {
-      range_start <- as.integer(m[1, 2])
-      range_end <- as.integer(m[1, 3])
-      expected_n <- range_end - range_start + 1
-      if (nrow(df) == expected_n) {
-        message(sprintf("%s: %d/%d Datensaetze wie erwartet eingelesen", basename(f), nrow(df), expected_n))
-      } else {
-        warning(sprintf(
-          "%s: erwartet %d Datensaetze (Bereich %d-%d laut Dateiname), aber %d eingelesen",
-          basename(f), expected_n, range_start, range_end, nrow(df)
-        ))
-      }
-    } else {
-      warning(sprintf("%s: Datensatz-Bereich konnte nicht aus dem Dateinamen gelesen werden", basename(f)))
-    }
-
-    if (is.null(result)) result <- df else result <- bind_rows(result, df)
-  }
-  result
+  # Write all lines to the file as UTF-8 text. Opening the file in binary mode
+  # ("wb") makes the result independent of the Windows language settings, so
+  # that special characters arrive intact.
+  con <- file(path, open = "wb")
+  writeLines(enc2utf8(unlist(records)), con, sep = "\r\n", useBytes = TRUE)
+  close(con)
+  invisible(path)
 }
 ```
 
-## Einlesen und Zusammenfuehren: Block B12
+## Steps 1 to 4: Read, standardise, clean and deduplicate
+
+This section does the main work. It reads the six exports, brings them into the
+common layout, stacks them into one table (`papers_combined`), cleans the text,
+and merges duplicates. The result is `papers_dedup`, with one row per paper.
 
 ```{r}
+# Which search this run refers to. The export files carry these two labels in
+# their names (e.g. "EBSCO_B12_24_09.csv"): the search block and the export date
+# (24 September).
 block <- "B12"
+stamp <- "24_09"
 
-# EBSCO (APA-Schema: title, abstract, contributors, doi)
-papers_ebsco_b12 <- read_csv(here::here("papers", paste0("EBSCO_", block, "_25_08.csv")))
+# ---- Step 1: read the six exports --------------------------------------------
 
-# FIS -- Semikolon-getrennt, siehe read_fis_csv() oben fuer die Kopfzeilen-Erkennung.
-papers_fis_b12 <- read_fis_csv(here::here("papers", paste0("FIS_", block, "_25_08.csv")))
+# EBSCO: one CSV file
+papers_ebsco <- read_csv(here::here("papers", paste0("EBSCO_", block, "_", stamp, ".csv")), col_types = all_text)
 
-# OpenAlex-Export (Title, Author, Abstract, DOI) wird eingelesen, aber bewusst
-# NICHT in papers_combined_b12 aufgenommen (siehe Entscheidung unten bei
-# standardize_export): OpenAlex lieferte den grossen Mehrheit der nach dem
-# Dedup weiterhin fehlenden Abstracts (86.8%), und eine Stichprobe der nur ueber
-# OpenAlex gefundenen Datensaetze (4.468 ueber B12+B13) wirkte inhaltlich von
-# geringer Qualitaet/Relevanz. Mit sieben weiteren Datenbanken bleibt die
-# Suche trotzdem breit abgedeckt.
-papers_oa_b12 <- read_csv(here::here("papers", paste0("OA_", block, "_25_08.csv")))
+# FIS: one CSV file with semicolons (see read_fis_csv() for the header handling)
+papers_fis <- read_fis_csv(here::here("papers", paste0("FIS_", block, "_", stamp, ".csv")))
 
-# ID-Ordner: mehrere TecFinder-Exporte im RIS-Format (EndNote-Dialekt: T1/A1/DO/N2)
-papers_id_b12_files <- list.files(here::here("papers", paste0("ID_", block, "_25_08")), pattern = "\\.ris$", full.names = TRUE)
-papers_id_b12 <- read_multi(papers_id_b12_files, read_ris_repaired)
+# TecFinder (folder "ID_..."): several RIS files, read one by one and stacked.
+# Sub-database and document type are stored with a German label in front
+# (M3 "Datenbank: ...", M2 "Dokumenttyp: ..."); the label is removed.
+papers_id_files <- list.files(here::here("papers", paste0("ID_", block, "_", stamp)),
+                               pattern = "\\.ris$", full.names = TRUE)
+papers_id <- read_multi(papers_id_files, read_ris_repaired)
+papers_id$database_extracted <- extract_tagged_value(papers_id, "M3", "^Datenbank:\\s*")
+papers_id$doc_type_extracted <- extract_tagged_value(papers_id, "M2", "^Dokumenttyp:\\s*")
 
-# PQ-Ordner: mehrere WoS-artige .xls-Exporte (reduzierte Spalten, kein Abstract).
-# Wird eingelesen, aber bewusst NICHT in papers_combined_b12 aufgenommen (siehe
-# standardize_export unten): PQ hat serienmaessig gar kein Abstract-Feld und war
-# nach OpenAlex die zweitgroesste Quelle fehlender Abstracts (11.4%, ~597
-# Datensaetze) -- gleiche Begruendung wie bei OpenAlex.
-papers_pq_b12_files <- list.files(here::here("papers", paste0("PQ_", block, "_25_08")), pattern = "\\.xls$", full.names = TRUE)
-papers_pq_b12 <- read_multi(papers_pq_b12_files, readxl::read_xls)
+# PSYNDEX: one RIS file. The DOI is picked out of the mixed field M1 and the
+# document type out of the notes field (see the two extract_ functions above).
+papers_psyndex <- read_ris_repaired(here::here("papers", paste0("PSYNDEX_", block, "_", stamp, ".ris")))
+papers_psyndex$doi_extracted <- extract_doi_from_m1(papers_psyndex)
+papers_psyndex$doc_type_extracted <- extract_psyndex_doctype(papers_psyndex)
 
-# PSYNDEX (RIS, wie LIVIVO) -- DOI steckt im Mehrfachfeld M1, Dokumenttyp
-# (bestmoeglich) im Mehrfachfeld N1
-papers_psyndex_b12 <- read_ris_repaired(here::here("papers", paste0("PSYNDEX_", block, "_25_08.ris")))
-papers_psyndex_b12$doi_extracted <- extract_doi_from_m1(papers_psyndex_b12)
-papers_psyndex_b12$doc_type_extracted <- extract_psyndex_doctype(papers_psyndex_b12)
+# Web of Science: a folder with several numbered Excel files
+papers_wos <- read_wos_xls_folder(here::here("papers", paste0("WOS_", block, "_", stamp)))
 
-# TecFinder: Datenbank/Dokumenttyp stecken in M3 ("Datenbank: ...") bzw.
-# M2 ("Dokumenttyp: ...") und muessen vom Praefix befreit werden.
-papers_id_b12$database_extracted <- extract_tagged_value(papers_id_b12, "M3", "^Datenbank:\\s*")
-papers_id_b12$doc_type_extracted <- extract_tagged_value(papers_id_b12, "M2", "^Dokumenttyp:\\s*")
+# Scopus: one CSV file
+papers_sco <- read_csv(here::here("papers", paste0("SCO_", block, "_", stamp, ".csv")), col_types = all_text)
 
-# WoS-Ordner: mehrere nummerierte E-Mail-Teil-Exporte (Plain-Text-Tag-Format,
-# z.B. "..._1_400.txt"). Datum im Ordnernamen weicht von den anderen Quellen ab
-# (26_08 statt 25_08), da dieser Export an einem anderen Tag erstellt wurde.
-# Liefert bereits das Zielschema (title/authors/abstract/doi/doc_type).
-papers_wos_email_b12 <- read_wos_email_folder(here::here("papers", paste0("WOS_", block, "_26_08")))
+# ---- Step 2: bring all exports into the common layout ------------------------
 
-# Scopus-Export (Title, Authors, Abstract, DOI, Document Type)
-papers_sco_b12 <- read_csv(here::here("papers", paste0("SCO_", block, "_28_08.csv")))
+# FIS stores the pages in one field, either as a range ("S. 342-360") or as a
+# page count ("18 S."). Only real ranges are split into first and last page.
+papers_fis$page_start <- str_match(papers_fis$SEI, "(\\d+)\\s*-\\s*(\\d+)")[, 2]
+papers_fis$page_end <- str_match(papers_fis$SEI, "(\\d+)\\s*-\\s*(\\d+)")[, 3]
 
-papers_combined_b12 <- bind_rows(
-  standardize_export(papers_ebsco_b12, "ebsco", "title", "contributors", "abstract", "doi",
-                      "longDBName", "docTypes"),
-  standardize_export(papers_fis_b12, "fis", "TIT", "AUT", "ABS", "DOI",
-                      NULL, "DOK"),
-  # OpenAlex bewusst ausgeschlossen -- siehe Kommentar bei papers_oa_b12 oben.
-  standardize_export(papers_id_b12, "id_tecfinder", c("title", "T1"), c("author", "A1"), c("N2", "abstract"), c("doi", "DO", "DI"),
-                      "database_extracted", "doc_type_extracted"),
-  # PQ bewusst ausgeschlossen -- siehe Kommentar bei papers_pq_b12 oben.
-  standardize_export(papers_psyndex_b12, "psyndex", "title", "author", c("N2", "abstract"), "doi_extracted",
-                      NULL, "doc_type_extracted"),
-  standardize_export(papers_wos_email_b12, "wos_email", "title", "authors", "abstract", "doi",
-                      NULL, "doc_type"),
-  standardize_export(papers_sco_b12, "scopus", "Title", "Authors", "Abstract", "DOI",
-                      NULL, "Document Type")
-) |> fill_database_fallback() |> clean_placeholder_abstracts()
+# For the two RIS sources (TecFinder, PSYNDEX) the column names depend on how
+# synthesisr translates the RIS tags (T2 becomes "source", JO becomes "journal",
+# Y1/PY become "year", ...). Several candidate names are therefore given for
+# each field, including the raw tags.
+ris_year <- c("year", "Y1", "PY")
+ris_journal <- c("journal", "source", "JO", "JF", "T2", "T3")
+ris_volume <- c("volume", "VL")
+ris_issue <- c("issue", "IS")
+ris_start <- c("start_page", "SP")
+ris_end <- c("end_page", "EP")
 
-papers_combined_b12 <- drop_empty_records(papers_combined_b12, "Block B12")
+# One standardize_export() call per database. The arguments name, in this order,
+# the export's columns for: title, authors, abstract, DOI, sub-database,
+# document type, year, journal, volume, issue, first page, last page (NULL = the
+# export has no such column). bind_rows() stacks the six results.
+# The last line applies the cleaning steps (step 3) to the stacked table.
+papers_combined <- bind_rows(
+  standardize_export(papers_ebsco, "ebsco", "title", "contributors", "abstract", "doi",
+                      "longDBName", "docTypes",
+                      "publicationDate", "source", "volume", "issue", "pageStart", "pageEnd"),
+  standardize_export(papers_fis, "fis", "TIT", "AUT", "ABS", "DOI",
+                      NULL, "DOK",
+                      "JAR", "ZST", "ZJG", "ZHE", "page_start", "page_end"),
+  standardize_export(papers_id, "id_tecfinder", c("title", "T1"), c("author", "A1"), c("N2", "abstract"), c("doi", "DO", "DI"),
+                      "database_extracted", "doc_type_extracted",
+                      ris_year, ris_journal, ris_volume, ris_issue, ris_start, ris_end),
+  standardize_export(papers_psyndex, "psyndex", "title", "author", c("N2", "abstract"), "doi_extracted",
+                      NULL, "doc_type_extracted",
+                      ris_year, ris_journal, ris_volume, ris_issue, ris_start, ris_end),
+  standardize_export(papers_wos, "wos", "Article Title", "Authors", "Abstract", "DOI",
+                      NULL, "Document Type",
+                      "Publication Year", "Source Title", "Volume", "Issue",
+                      c("Start Page", "Article Number"), "End Page"),
+  standardize_export(papers_sco, "scopus", "Title", "Authors", "Abstract", "DOI",
+                      NULL, "Document Type",
+                      "Year", "Source title", "Volume", "Issue", c("Page start", "Art. No."), "Page end")
+) |> fill_database_fallback() |> clean_placeholder_abstracts() |> clean_text_fields()
 
-papers_b12_dedup_matches <- find_duplicates(papers_combined_b12$title,
-                                             method = "string_osa",
-                                             rm_punctuation = T,
-                                             to_lower = T)
-papers_b12_dedup <- extract_unique_references(papers_combined_b12, matches = papers_b12_dedup_matches)
+# ---- Step 3 (continued): remove records without a title ----------------------
 
-message(sprintf("Block B12: %d Datensaetze eingelesen, %d nach Dedup", nrow(papers_combined_b12), nrow(papers_b12_dedup)))
+papers_combined <- drop_empty_records(papers_combined)
+
+# Check: how complete is the bibliographic information per database (share of
+# records that have a year, a journal, a volume, a first page)? A value of 0 %
+# for one database means that a column name above does not match the export.
+papers_combined |>
+  group_by(source) |>
+  summarise(
+    n = n(),
+    pct_year = round(100 * mean(!is.na(year)), 1),
+    pct_journal = round(100 * mean(!is.na(journal)), 1),
+    pct_volume = round(100 * mean(!is.na(volume)), 1),
+    pct_start_page = round(100 * mean(!is.na(start_page)), 1),
+    .groups = "drop"
+  ) |>
+  print()
+
+# ---- Step 4: deduplicate -----------------------------------------------------
+
+# 4a) Find the clusters of duplicates (rules: see dedup_title_doi() above).
+#     papers_dedup_matches holds the cluster number of every record.
+#     doi_review_cases lists records that share a DOI but were deliberately NOT
+#     merged (one database lists the DOI under different titles: book + chapter).
+dedup_result <- dedup_title_doi(papers_combined)
+papers_dedup_matches <- dedup_result$matches
+doi_review_cases <- dedup_result$review
+
+# 4b) Merge each cluster into a single record. For every column the longest
+#     value found in the cluster is kept, so the merged record carries the most
+#     complete title, author list and abstract available. The function also adds
+#     the column n_duplicates (how many records were merged into this one).
+papers_dedup <- extract_unique_references(papers_combined, matches = papers_dedup_matches)
+
+# 4c) For source, doc_type and doi "longest value" is not meaningful. They are
+#     replaced by values computed from all records of the cluster (see
+#     cluster_fields() above). stopifnot() halts the script should the two
+#     tables not have the same number of rows.
+papers_dedup_fields <- cluster_fields(papers_combined, papers_dedup_matches)
+stopifnot(nrow(papers_dedup_fields) == nrow(papers_dedup))
+papers_dedup$source <- papers_dedup_fields$source
+papers_dedup$n_sources <- papers_dedup_fields$n_sources
+papers_dedup$doc_type <- papers_dedup_fields$doc_type
+papers_dedup$doi <- papers_dedup_fields$doi
+
+# 4d) Give every paper a fixed identifier, e.g. "B12_24_09_00042" (search block,
+#     export date, running number). It travels to Covidence as the accession
+#     number and links a Covidence export back to papers_final_*.csv.
+#     The numbers stay the same only as long as the input files and the
+#     deduplication rules are unchanged.
+papers_dedup$record_id <- sprintf("%s_%s_%05d", block, stamp, seq_len(nrow(papers_dedup)))
+
+message(sprintf("%d records read, %d after deduplication", nrow(papers_combined), nrow(papers_dedup)))
 ```
 
-## Einlesen und Zusammenfuehren: Block B13
+## Steps 5 to 7: Exclude by document type, remove incomplete records, export
+
+Starting from the deduplicated table, this section removes items that are not
+research contributions, then records that cannot be screened, and writes the
+final list (`papers_final`) to two files.
 
 ```{r}
-block <- "B13"
+# ---- Step 5: exclude by document type ----------------------------------------
 
-# EBSCO
-papers_ebsco_b13 <- read_csv(here::here("papers", paste0("EBSCO_", block, "_25_08.csv")))
-
-# FIS -- siehe read_fis_csv() oben fuer die Kopfzeilen-Erkennung.
-papers_fis_b13 <- read_fis_csv(here::here("papers", paste0("FIS_", block, "_25_08.csv")))
-
-# OpenAlex -- bewusst nicht in papers_combined_b13 aufgenommen (siehe Begruendung
-# beim B12-Block oben).
-papers_oa_b13 <- read_csv(here::here("papers", paste0("OA_", block, "_25_08.csv")))
-
-# ID: fuer B13 liegt nur eine einzelne .ris-Datei vor (kein Ordner mit mehreren
-# TecFinder-Exporten wie bei B12), aber im selben EndNote-Dialekt.
-papers_id_b13 <- read_ris_repaired(here::here("papers", paste0("ID_", block, "_25_08.ris")))
-papers_id_b13$database_extracted <- extract_tagged_value(papers_id_b13, "M3", "^Datenbank:\\s*")
-papers_id_b13$doc_type_extracted <- extract_tagged_value(papers_id_b13, "M2", "^Dokumenttyp:\\s*")
-
-# PQ-Ordner -- bewusst nicht in papers_combined_b13 aufgenommen (siehe
-# Begruendung beim B12-Block oben).
-papers_pq_b13_files <- list.files(here::here("papers", paste0("PQ_", block, "_25_08")), pattern = "\\.xls$", full.names = TRUE)
-papers_pq_b13 <- read_multi(papers_pq_b13_files, readxl::read_xls)
-
-# PSYNDEX
-papers_psyndex_b13 <- read_ris_repaired(here::here("papers", paste0("PSYNDEX_", block, "_25_08.ris")))
-papers_psyndex_b13$doi_extracted <- extract_doi_from_m1(papers_psyndex_b13)
-papers_psyndex_b13$doc_type_extracted <- extract_psyndex_doctype(papers_psyndex_b13)
-
-# WoS-Ordner (siehe B12-Block oben)
-papers_wos_email_b13 <- read_wos_email_folder(here::here("papers", paste0("WOS_", block, "_26_08")))
-
-# Scopus-Export
-papers_sco_b13 <- read_csv(here::here("papers", paste0("SCO_", block, "_28_08.csv")))
-
-papers_combined_b13 <- bind_rows(
-  standardize_export(papers_ebsco_b13, "ebsco", "title", "contributors", "abstract", "doi",
-                      "longDBName", "docTypes"),
-  standardize_export(papers_fis_b13, "fis", "TIT", "AUT", "ABS", "DOI",
-                      NULL, "DOK"),
-  # OpenAlex bewusst ausgeschlossen -- siehe Kommentar bei papers_oa_b13 oben.
-  standardize_export(papers_id_b13, "id_tecfinder", c("title", "T1"), c("author", "A1"), c("N2", "abstract"), c("doi", "DO", "DI"),
-                      "database_extracted", "doc_type_extracted"),
-  # PQ bewusst ausgeschlossen -- siehe Kommentar bei papers_pq_b13 oben.
-  standardize_export(papers_psyndex_b13, "psyndex", "title", "author", c("N2", "abstract"), "doi_extracted",
-                      NULL, "doc_type_extracted"),
-  standardize_export(papers_wos_email_b13, "wos_email", "title", "authors", "abstract", "doi",
-                      NULL, "doc_type"),
-  standardize_export(papers_sco_b13, "scopus", "Title", "Authors", "Abstract", "DOI",
-                      NULL, "Document Type")
-) |> fill_database_fallback() |> clean_placeholder_abstracts()
-
-papers_combined_b13 <- drop_empty_records(papers_combined_b13, "Block B13")
-
-papers_b13_dedup_matches <- find_duplicates(papers_combined_b13$title,
-                                             method = "string_osa",
-                                             rm_punctuation = T,
-                                             to_lower = T)
-
-papers_b13_dedup <- extract_unique_references(papers_combined_b13, matches = papers_b13_dedup_matches)
-
-message(sprintf("Block B13: %d Datensaetze eingelesen, %d nach Dedup", nrow(papers_combined_b13), nrow(papers_b13_dedup)))
-```
-
-## Ausschluss nach Dokumenttyp
-
-```{r}
-# Dokumenttypen, die laut Screening-Vorgabe ausgeschlossen werden sollen (z.B.
-# Editorials, Leserbriefe, Buchbesprechungen, Konferenz-Abstracts etc. -- keine
-# eigenstaendigen Forschungsbeitraege). Angewendet auf den finalen, deduplizierten
-# doc_type (das per-Feld-Merge von extract_unique_references waehlt je Cluster
-# den laengsten vorhandenen Wert). Datensaetze ohne doc_type (nicht jede Quelle
-# liefert dieses Feld) werden NICHT ausgeschlossen, da das Kriterium auf sie
-# nicht anwendbar ist.
+# Document types that are excluded according to the screening protocol
+# (editorials, letters, book reviews, meeting abstracts etc.). The spellings are
+# those used by the databases.
 excluded_doc_types <- c(
-  "Abstract", "Book Review", "Comment/Reply",
+  "Book Review", "Comment/Reply",
   "Editorial", "Editorial Material", "Interview", "Letter", "Letter to the Editor",
   "Meeting Abstract", "News Item", "Review-Book",
-  "Short survey", "Speech", "Symposium", "Themenheft; Zeitschriftenaufsatz"
+  "Short survey", "Symposium", "Opinion",
+  "Literary Criticism", "Column/Reply"
 )
 
-papers_b12_final <- papers_b12_dedup |> filter(is.na(doc_type) | !(doc_type %in% excluded_doc_types))
-papers_b13_final <- papers_b13_dedup |> filter(is.na(doc_type) | !(doc_type %in% excluded_doc_types))
+# Rule: a paper is excluded only if ALL databases that report a document type
+# for it agree that the type is an excluded one. If even one database reports an
+# admissible type (e.g. Scopus says "Article", WoS says "Editorial Material"),
+# the paper stays in. Papers without any document type also stay in, because the
+# criterion cannot be applied to them.
+#
+# For each cluster, count over its original records (from papers_combined):
+#   n_typed     how many records report a document type at all
+#   n_excluded  how many of those report an excluded type
+doc_type_by_cluster <- papers_combined |>
+  mutate(cluster = papers_dedup_matches, has_type = !is.na(doc_type) & doc_type != "") |>
+  group_by(cluster) |>
+  summarise(
+    n_typed = sum(has_type),
+    n_excluded = sum(has_type & doc_type %in% excluded_doc_types),
+    .groups = "drop"
+  ) |>
+  arrange(cluster)
 
-message(sprintf("Block B12: %d von %d Datensaetzen nach Dokumenttyp-Ausschluss entfernt (%d verbleiben)",
-                 nrow(papers_b12_dedup) - nrow(papers_b12_final), nrow(papers_b12_dedup), nrow(papers_b12_final)))
-message(sprintf("Block B13: %d von %d Datensaetzen nach Dokumenttyp-Ausschluss entfernt (%d verbleiben)",
-                 nrow(papers_b13_dedup) - nrow(papers_b13_final), nrow(papers_b13_dedup), nrow(papers_b13_final)))
+# Safety check: the counts must line up row by row with papers_dedup (cluster
+# numbers run from 1 upwards and papers_dedup is in exactly that order).
+# Otherwise the script stops here.
+stopifnot(nrow(doc_type_by_cluster) == nrow(papers_dedup),
+          all(doc_type_by_cluster$cluster == seq_len(nrow(papers_dedup))))
 
-# Kontrolle: welche der ausgeschlossenen Typen kamen tatsaechlich vor, und wie oft?
-excluded_doc_type_counts <- bind_rows(
-  papers_b12_dedup |> filter(doc_type %in% excluded_doc_types) |> mutate(block = "B12", .before = 1),
-  papers_b13_dedup |> filter(doc_type %in% excluded_doc_types) |> mutate(block = "B13", .before = 1)
-) |>
+# Mark a paper for exclusion if at least one record reports a type and every
+# record that reports a type reports an excluded one
+papers_dedup$exclude_doc_type <- doc_type_by_cluster$n_typed > 0 &
+  doc_type_by_cluster$n_excluded == doc_type_by_cluster$n_typed
+
+# Keep the papers that are not marked
+papers_final <- papers_dedup |> filter(!exclude_doc_type)
+
+message(sprintf("%d of %d records removed by document type (%d remain)",
+                 nrow(papers_dedup) - nrow(papers_final), nrow(papers_dedup), nrow(papers_final)))
+message(sprintf("%d records are kept although at least one database reports an excluded type",
+                 sum(doc_type_by_cluster$n_excluded > 0 & !papers_dedup$exclude_doc_type)))
+
+# For transparency: which type combinations were excluded, and how often ...
+excluded_doc_type_counts <- papers_dedup |>
+  filter(exclude_doc_type) |>
   count(doc_type, sort = TRUE)
 excluded_doc_type_counts
 
-# Zusaetzlich: nach dem Dokumenttyp-Ausschluss verbleibende Datensaetze ohne
-# Titel oder ohne Abstract entfernen (title/abstract == NA oder "") -- ohne
-# beides ist ein Datensatz fuers Screening nicht brauchbar.
-n_b12_before_completeness <- nrow(papers_b12_final)
-n_b13_before_completeness <- nrow(papers_b13_final)
+# ... and which papers were kept although one database reports an excluded type
+# (the databases disagree)?
+doc_type_disagreements <- papers_dedup |>
+  filter(doc_type_by_cluster$n_excluded > 0, !exclude_doc_type) |>
+  select(title, doc_type, source)
+doc_type_disagreements
 
-papers_b12_final <- papers_b12_final |>
-  filter(!is.na(title), title != "", !is.na(abstract), abstract != "")
-papers_b13_final <- papers_b13_final |>
+# ---- Step 6: remove incomplete records ---------------------------------------
+
+# Remove the remaining records that have no title or no abstract. Without both,
+# a record cannot be screened on title and abstract.
+n_before_completeness <- nrow(papers_final)
+
+papers_final <- papers_final |>
   filter(!is.na(title), title != "", !is.na(abstract), abstract != "")
 
-message(sprintf("Block B12: %d Datensaetze ohne Titel/Abstract zusaetzlich entfernt (%d verbleiben)",
-                 n_b12_before_completeness - nrow(papers_b12_final), nrow(papers_b12_final)))
-message(sprintf("Block B13: %d Datensaetze ohne Titel/Abstract zusaetzlich entfernt (%d verbleiben)",
-                 n_b13_before_completeness - nrow(papers_b13_final), nrow(papers_b13_final)))
+message(sprintf("%d further records without title/abstract removed (%d remain)",
+                 n_before_completeness - nrow(papers_final), nrow(papers_final)))
+
+# ---- Step 7: export ----------------------------------------------------------
+
+# 7a) CSV file: the complete version with all columns, written to the project
+#     folder as "papers_final_<block>_<date>.csv".
+#       source     all databases in which the paper was found
+#       n_sources  the number of those databases
+#       doc_type   all document types reported for it
+#       doi        clickable DOI link(s)
+#       n_duplicates  number of original records merged into this one
+papers_final_path <- here::here(paste0("papers_final_", block, "_", stamp, ".csv"))
+papers_final |>
+  select(record_id, title, authors, year, journal, volume, issue, start_page, end_page,
+         abstract, doi, doc_type, source, n_sources, database, n_duplicates) |>
+  write_csv(papers_final_path, na = "")
+message(sprintf("Written: %s (%d records)", papers_final_path, nrow(papers_final)))
+
+# 7b) RIS file: the same records for import into Covidence (see
+#     write_ris_covidence() above). The CSV remains the complete version;
+#     record_id links the two.
+papers_final_ris_path <- here::here(paste0("papers_final_", block, "_", stamp, ".ris"))
+write_ris_covidence(papers_final, papers_final_ris_path)
+message(sprintf("Written: %s (%d records)", papers_final_ris_path, nrow(papers_final)))
 ```
 
-## Kontrolle: gehen beim Dedup Abstracts verloren?
+## Check: does the deduplication lose abstracts?
+
+When several records are merged into one, the merged record should have an
+abstract whenever at least one of the original records had one. This section
+verifies that on the actual result. The share of lost abstracts should be 0 %.
 
 ```{r}
-# WICHTIG (Erkenntnis nach laengerer Fehlersuche): extract_unique_references()
-# behaelt NICHT einfach "die erste Zeile" eines Duplikat-Clusters. Im Sourcecode
-# (type = "merge", der Standard) wird JEDE SPALTE EINZELN ueber alle Zeilen des
-# Clusters aufgefuellt -- pro Spalte gewinnt der Wert mit den meisten Zeichen
-# (nchar), NA zaehlt als 0. D.h. ein vorhandener Abstract/DOI wird bereits vom
-# Standardverhalten korrekt bevorzugt; es geht dabei nichts verloren. (Eine
-# fruehere Version dieses Skripts ging faelschlich von "erste Zeile gewinnt"
-# aus und implementierte deshalb eine eigene merge_duplicate_clusters()-Funktion
-# -- die war unnoetig, siehe print(synthesisr::extract_unique_references).)
+# How the merge works (synthesisr::extract_unique_references() with its default
+# setting type = "merge"): it does NOT simply keep the first record of a
+# cluster. Every column is filled separately from all records of the cluster;
+# the value with the most characters wins, and a missing value counts as length
+# zero. An abstract or DOI that exists in any record is therefore carried over.
 #
-# Diese Funktion prueft direkt am tatsaechlichen Ergebnis (nicht an einer
-# Annahme ueber das Verhalten), ob ein Cluster, das irgendwo einen Abstract
-# hatte, im deduplizierten Datensatz trotzdem ohne Abstract dasteht.
+# This function checks that on the actual result instead of relying on the
+# description above. It counts
+#   n_clusters_with_abstract  clusters in which at least one record had an
+#                             abstract
+#   n_missing_in_result       how many of those have no abstract after merging
+#   pct_lost                  the second number as a percentage of the first
 validate_no_abstract_loss <- function(combined_df, dedup_df, matches) {
   has_abstract <- !is.na(combined_df$abstract) & combined_df$abstract != ""
-  # tapply sortiert nach den (numerischen) Cluster-Labels aufsteigend -- exakt
-  # dieselbe Reihenfolge, die extract_unique_references() intern ueber split()
-  # erzeugt, daher richtungssicher mit dedup_df's Zeilenreihenfolge vergleichbar.
+  # tapply() goes through the clusters in ascending order of their number, which
+  # is the row order of the merged table, so the two can be compared row by row.
   cluster_has_abstract <- tapply(has_abstract, matches, any)
   dedup_has_abstract <- !is.na(dedup_df$abstract) & dedup_df$abstract != ""
 
@@ -567,261 +1035,218 @@ validate_no_abstract_loss <- function(combined_df, dedup_df, matches) {
   n_actually_missing <- sum(cluster_has_abstract & !dedup_has_abstract)
 
   tibble(
-    n_cluster_mit_abstract_irgendwo = n_should_have,
-    n_davon_im_ergebnis_fehlend = n_actually_missing,
-    anteil_verloren_pct = if (n_should_have > 0) round(100 * n_actually_missing / n_should_have, 1) else 0
+    n_clusters_with_abstract = n_should_have,
+    n_missing_in_result = n_actually_missing,
+    pct_lost = if (n_should_have > 0) round(100 * n_actually_missing / n_should_have, 1) else 0
   )
 }
 
-abstract_loss_b12 <- validate_no_abstract_loss(papers_combined_b12, papers_b12_dedup, papers_b12_dedup_matches) |>
-  mutate(block = "B12", .before = 1)
-abstract_loss_b13 <- validate_no_abstract_loss(papers_combined_b13, papers_b13_dedup, papers_b13_dedup_matches) |>
-  mutate(block = "B13", .before = 1)
+abstract_loss_summary <- validate_no_abstract_loss(papers_combined, papers_dedup, papers_dedup_matches)
+abstract_loss_summary # pct_lost should be 0
 
-abstract_loss_summary <- bind_rows(abstract_loss_b12, abstract_loss_b13)
-abstract_loss_summary # anteil_verloren_pct sollte 0 sein
-
-# Vorher/nachher-Abdeckung: der Anstieg (falls vorhanden) kommt daher, dass
-# doppelte Zeilen OHNE Abstract in Zeilen MIT Abstract aufgehen, sobald
-# irgendeine Kopie im Cluster einen hatte.
+# Share of records with an abstract before and after deduplication. The share
+# can rise: duplicate records WITHOUT an abstract are absorbed into records WITH
+# one as soon as any copy in the cluster had an abstract.
 abstract_counts <- tibble(
-  block = c("B12", "B13"),
-  n_vorher = c(nrow(papers_combined_b12), nrow(papers_combined_b13)),
-  abstract_vorher = c(sum(!is.na(papers_combined_b12$abstract) & papers_combined_b12$abstract != ""),
-                       sum(!is.na(papers_combined_b13$abstract) & papers_combined_b13$abstract != "")),
-  n_nachher = c(nrow(papers_b12_dedup), nrow(papers_b13_dedup)),
-  abstract_nachher = c(sum(!is.na(papers_b12_dedup$abstract) & papers_b12_dedup$abstract != ""),
-                        sum(!is.na(papers_b13_dedup$abstract) & papers_b13_dedup$abstract != ""))
+  n_before = nrow(papers_combined),
+  abstract_before = sum(!is.na(papers_combined$abstract) & papers_combined$abstract != ""),
+  n_after = nrow(papers_dedup),
+  abstract_after = sum(!is.na(papers_dedup$abstract) & papers_dedup$abstract != "")
 ) |>
   mutate(
-    abstract_pct_vorher = round(100 * abstract_vorher / n_vorher, 1),
-    abstract_pct_nachher = round(100 * abstract_nachher / n_nachher, 1)
+    abstract_pct_before = round(100 * abstract_before / n_before, 1),
+    abstract_pct_after = round(100 * abstract_after / n_after, 1)
   )
 abstract_counts
 ```
 
-## Analyse: wo fehlen Abstracts?
+## Analysis: which databases deliver records without an abstract?
+
+This looks at the records *before* deduplication, i.e. at what each database
+delivered. It answers: how reliably does each database (and each document type)
+come with an abstract? All figures are percentages of records without an
+abstract; `n` is the number of records the percentage is based on.
 
 ```{r}
-# Beide Bloecke werden hier VOR dem Dedup zusammengefasst, weil das Dedup die
-# Quellen-Zuordnung verzerren wuerde (ein Titel wird beim Dedup genau einer
-# ueberlebenden Quelle zugeordnet, auch wenn er in mehreren Quellen vorkam) -
-# fuer eine Analyse "welche Quelle liefert wie oft einen Abstract" sind daher
-# alle urspruenglichen Datensaetze relevant, nicht nur die deduplizierten.
-papers_all_raw <- bind_rows(
-  papers_combined_b12 |> mutate(block = "B12", .before = 1),
-  papers_combined_b13 |> mutate(block = "B13", .before = 1)
-) |>
+# Use the records BEFORE deduplication: the question is what each database
+# delivers, so every original record counts, not only the merged ones.
+# has_abstract is TRUE for a record with an abstract and FALSE otherwise.
+papers_raw <- papers_combined |>
   mutate(has_abstract = !is.na(abstract) & abstract != "")
 
-# 1) Nach Quelle (Anbieter)
-missing_by_source <- papers_all_raw |>
+# 1) By database: number of records and share without an abstract, sorted from
+#    the highest share downwards
+missing_by_source <- papers_raw |>
   group_by(source) |>
   summarise(
     n = n(),
-    abstract_fehlt_pct = round(100 * mean(!has_abstract), 1),
+    pct_missing_abstract = round(100 * mean(!has_abstract), 1),
     .groups = "drop"
   ) |>
-  arrange(desc(abstract_fehlt_pct))
+  arrange(desc(pct_missing_abstract))
 missing_by_source
 
-# 2) Nach Quelle + Datenbank (feinere Ebene, z.B. einzelne EBSCO-Unterdatenbanken
-# oder TecFinder-Datenbanken)
-missing_by_source_database <- papers_all_raw |>
+# 2) By database and sub-database (finer level, e.g. the individual EBSCO or
+#    TecFinder sub-databases)
+missing_by_source_database <- papers_raw |>
   group_by(source, database) |>
   summarise(
     n = n(),
-    abstract_fehlt_pct = round(100 * mean(!has_abstract), 1),
+    pct_missing_abstract = round(100 * mean(!has_abstract), 1),
     .groups = "drop"
   ) |>
-  arrange(desc(abstract_fehlt_pct))
+  arrange(desc(pct_missing_abstract))
 missing_by_source_database
 
-# 3) Nach Dokumenttyp (nur Datensaetze, fuer die ueberhaupt ein Dokumenttyp
-# vorliegt -- nicht jede Quelle liefert dieses Feld)
-missing_by_doc_type <- papers_all_raw |>
+# 3) By document type (only records that have a document type; not every
+#    database reports one)
+missing_by_doc_type <- papers_raw |>
   filter(!is.na(doc_type) & doc_type != "") |>
   group_by(doc_type) |>
   summarise(
     n = n(),
-    abstract_fehlt_pct = round(100 * mean(!has_abstract), 1),
+    pct_missing_abstract = round(100 * mean(!has_abstract), 1),
     .groups = "drop"
   ) |>
-  arrange(desc(abstract_fehlt_pct))
+  arrange(desc(pct_missing_abstract))
 missing_by_doc_type
 
-# 4) Nach Quelle + Dokumenttyp kombiniert (z.B. "PSYNDEX-Dissertationen haben
-# fast nie einen Abstract, PSYNDEX-Artikel dagegen meistens")
-missing_by_source_doc_type <- papers_all_raw |>
+# 4) By database and document type combined (e.g. "PSYNDEX dissertations almost
+#    never have an abstract, PSYNDEX articles usually do")
+missing_by_source_doc_type <- papers_raw |>
   filter(!is.na(doc_type) & doc_type != "") |>
   group_by(source, doc_type) |>
   summarise(
     n = n(),
-    abstract_fehlt_pct = round(100 * mean(!has_abstract), 1),
+    pct_missing_abstract = round(100 * mean(!has_abstract), 1),
     .groups = "drop"
   ) |>
-  arrange(desc(abstract_fehlt_pct))
+  arrange(desc(pct_missing_abstract))
 missing_by_source_doc_type
 
-ggplot(missing_by_source |> mutate(source = fct_reorder(source, abstract_fehlt_pct)),
-       aes(x = source, y = abstract_fehlt_pct)) +
+# Bar chart of table 1: one bar per database, labelled with the percentage
+ggplot(missing_by_source |> mutate(source = fct_reorder(source, pct_missing_abstract)),
+       aes(x = source, y = pct_missing_abstract)) +
   geom_col(fill = "#2563EB", width = 0.6) +
-  geom_text(aes(label = sprintf("%.1f%%", abstract_fehlt_pct)), hjust = -0.15, size = 3.5, color = "#1F2937") +
+  geom_text(aes(label = sprintf("%.1f%%", pct_missing_abstract)), hjust = -0.15, size = 3.5, color = "#1F2937") +
   coord_flip(clip = "off") +
   scale_y_continuous(limits = c(0, 100), expand = expansion(mult = c(0, 0.1))) +
   labs(
-    title = "Fehlende Abstracts nach Quelle",
-    subtitle = "Anteil der Datensaetze ohne Abstract, B12+B13 vor Dedup",
-    x = NULL, y = "Abstract fehlt (%)"
+    title = "Missing abstracts by database",
+    subtitle = "Share of records without an abstract, before deduplication",
+    x = NULL, y = "Abstract missing (%)"
   ) +
   theme_minimal(base_size = 12) +
   theme(panel.grid.major.y = element_blank(), panel.grid.minor = element_blank(), plot.title = element_text(face = "bold"))
 ```
 
-## Analyse: wo fehlt der Abstract noch nach dem Dedup?
+## Analysis: which papers still have no abstract after deduplication?
+
+The previous section shows which database on its own rarely delivers abstracts.
+That matters less once duplicates are merged, because the merged record takes
+the abstract from whichever database had one. The more relevant question is:
+for which papers is the abstract missing even *after* merging? Either the paper
+was found in only one database (so there was no second chance), or it was found
+in several databases and none of them had an abstract.
 
 ```{r}
-# Die Analyse oben zeigt, welche Quelle EINZELN selten Abstracts liefert -- das
-# ist aber weniger relevant, sobald das Dedup erfolgreich jeden verfuegbaren
-# Abstract in den ueberlebenden Datensatz uebernimmt (siehe Validierung oben:
-# 0% Verlust). Die eigentlich interessante Frage ist jetzt: bei welchen Papers
-# bleibt der Abstract auch NACH dem Dedup fehlend -- und lag das daran, dass es
-# nur in EINER Datenbank gefunden wurde (keine Chance auf einen Abstract von
-# anderswo), oder war das Paper in MEHREREN Datenbanken vertreten, von denen
-# aber KEINE einen Abstract hatte (das waere der eigentlich bedauerliche Fall)?
-#
-# Wichtig: extract_unique_references() behaelt in der Spalte "source" nur noch
-# den laengsten Quellennamen des Clusters, nicht mehr alle beteiligten Quellen.
-# Um zu wissen, welche Datenbanken fuer ein Paper verfuegbar waren, muss das
-# hier erneut aus papers_combined_b1X + der Cluster-Zuordnung (matches)
-# bestimmt werden -- in derselben, durch split() sortierten Cluster-Reihenfolge
-# wie extract_unique_references() sie erzeugt (siehe validate_no_abstract_loss
-# oben), damit die Zeilen exakt zu papers_b1X_dedup passen.
-cluster_source_info <- function(combined_df, matches) {
-  cluster_ids_sorted <- sort(unique(matches))
-  n <- length(cluster_ids_sorted)
-  n_sources <- integer(n)
-  source_combo <- character(n)
-
-  for (i in seq_len(n)) {
-    idx <- which(matches == cluster_ids_sorted[i])
-    srcs <- sort(unique(combined_df$source[idx]))
-    n_sources[i] <- length(srcs)
-    source_combo[i] <- paste(srcs, collapse = " + ")
-  }
-  tibble(n_sources = n_sources, source_combo = source_combo)
-}
-
-b12_info <- bind_cols(papers_b12_dedup, cluster_source_info(papers_combined_b12, papers_b12_dedup_matches))
-b13_info <- bind_cols(papers_b13_dedup, cluster_source_info(papers_combined_b13, papers_b13_dedup_matches))
-
-papers_dedup_enriched <- bind_rows(
-  b12_info |> mutate(block = "B12", .before = 1),
-  b13_info |> mutate(block = "B13", .before = 1)
-) |>
+# papers_dedup$source already lists ALL databases in which a paper was found
+# ("scopus + wos") and n_sources gives their number (see cluster_fields()).
+# source_combo is merely a more descriptive name for the same column.
+papers_dedup_enriched <- papers_dedup |>
+  mutate(source_combo = source) |>
   mutate(has_abstract = !is.na(abstract) & abstract != "")
 
-# 1) Gesamtquote nach Dedup
-message(sprintf("Abstract fehlt nach Dedup: %.1f%% (B12+B13 zusammen)",
+# 1) Overall share of papers without an abstract after deduplication
+message(sprintf("Abstract missing after deduplication: %.1f%%",
                  100 * mean(!papers_dedup_enriched$has_abstract)))
 
-# 2) Von den weiterhin fehlenden: nur eine Quelle vs. mehrere Quellen ohne Erfolg
+# 2) Of the papers still without an abstract: found in only one database, or in
+#    several databases none of which had an abstract?
 missing_by_coverage <- papers_dedup_enriched |>
   filter(!has_abstract) |>
-  mutate(abdeckung = if_else(n_sources == 1, "nur 1 Datenbank", "mehrere Datenbanken (keine mit Abstract)")) |>
-  count(abdeckung) |>
-  mutate(anteil_pct = round(100 * n / sum(n), 1))
+  mutate(coverage = if_else(n_sources == 1, "only 1 database", "several databases (none with an abstract)")) |>
+  count(coverage) |>
+  mutate(pct = round(100 * n / sum(n), 1))
 missing_by_coverage
 
-# 3) Bei "mehrere Datenbanken, trotzdem kein Abstract": welche Kombinationen
-# treten am haeufigsten auf? Das zeigt, welche Datenbank-Ueberschneidungen die
-# Luecke NICHT schliessen.
+# 3) For "several databases, still no abstract": the ten most frequent database
+#    combinations. This shows which overlaps do NOT close the gap.
 missing_source_combos <- papers_dedup_enriched |>
   filter(!has_abstract, n_sources > 1) |>
   count(source_combo, sort = TRUE) |>
-  mutate(anteil_pct = round(100 * n / sum(n), 1)) |>
+  mutate(pct = round(100 * n / sum(n), 1)) |>
   slice_head(n = 10)
 missing_source_combos
 
-# 4) Dokumenttyp der weiterhin fehlenden Faelle (z.B. Dissertationen/Berichte,
-# die generell selten einen Abstract in irgendeiner Datenbank haben)
+# 4) Document types of the papers still without an abstract, ten most frequent
+#    (e.g. dissertations or reports, which rarely have an abstract anywhere)
 missing_doc_type_post_dedup <- papers_dedup_enriched |>
   filter(!has_abstract, !is.na(doc_type) & doc_type != "") |>
   count(doc_type, sort = TRUE) |>
-  mutate(anteil_pct = round(100 * n / sum(n), 1)) |>
+  mutate(pct = round(100 * n / sum(n), 1)) |>
   slice_head(n = 10)
 missing_doc_type_post_dedup
 
-# 5) Wer steckt hinter den Dokumenttypen? (98.7% der Luecken sind ohnehin nur in
-# einer Datenbank vertreten, daher ist "source" hier fast immer eindeutig, nicht
-# nur der laengste Name aus mehreren.)
+# 5) Databases (or combinations of databases) from which the papers without an
+#    abstract come, 15 most frequent
 missing_source_doc_type_post_dedup <- papers_dedup_enriched |>
-  filter(!has_abstract, !is.na(doc_type) & doc_type != "") |>
-  count(source, doc_type, sort = TRUE) |>
-  mutate(anteil_pct = round(100 * n / sum(n), 1)) |>
-  slice_head(n = 15)
-missing_source_doc_type_post_dedup
-
-
-missing_source_doc_type_post_dedup <- papers_dedup_enriched |>
-  filter(!has_abstract, !is.na(doc_type) & doc_type != "") |>
+  filter(!has_abstract) |>
   count(source, sort = TRUE) |>
-  mutate(anteil_pct = round(100 * n / sum(n), 1)) |>
+  mutate(pct = round(100 * n / sum(n), 1)) |>
   slice_head(n = 15)
 missing_source_doc_type_post_dedup
 ```
 
-## Wiederkehrende Abstract-Texte (vermutliche Platzhalter)
+## Check: recurring abstract texts (likely placeholders)
+
+A genuine abstract is practically never word-for-word identical to that of
+another paper. If the same text occurs more than once, it is probably a
+placeholder that a database inserted instead of a real abstract. The tables
+here are meant for manual inspection; confirmed placeholders are added to
+`known_placeholder_abstracts` in the first section.
 
 ```{r}
-# Manche Quellen tragen statt eines echten Abstracts einen festen Platzhalter-
-# text ein (z.B. "[No abstract available]", bereits oben via
-# clean_placeholder_abstracts() zu NA korrigiert). Ein echter Abstract ist so
-# gut wie nie wortidentisch zu einem anderen Paper -- taucht derselbe Text also
-# mehrfach auf, ist das ein starkes Indiz fuer einen weiteren, bisher nicht
-# erkannten Platzhalter statt echtem Inhalt.
-papers_dedup_all <- bind_rows(
-  papers_b12_dedup |> mutate(block = "B12", .before = 1),
-  papers_b13_dedup |> mutate(block = "B13", .before = 1)
-)
-
-duplicate_abstracts <- papers_dedup_all |>
+# Every abstract text that occurs more than once among the deduplicated papers,
+# with the number of occurrences (n), most frequent first
+duplicate_abstracts <- papers_dedup |>
   filter(!is.na(abstract), abstract != "") |>
   count(abstract, sort = TRUE) |>
   filter(n > 1)
 
 duplicate_abstracts
 
-# Fallbezogene Ansicht: fuer jeden wiederkehrenden Abstract-Text alle Faelle,
-# in denen er auftaucht (Titel/Quelle/Block), zum manuellen Durchsehen -- sortiert
-# nach Haeufigkeit des Textes und dann nach dem Text selbst, damit alle Faelle
-# desselben Textes zusammenstehen.
-duplicate_abstract_cases <- papers_dedup_all |>
+# The same per paper: for every recurring text, all papers that carry it (with
+# database, title and document type), sorted so that the papers sharing a text
+# stand together
+duplicate_abstract_cases <- papers_dedup |>
   filter(abstract %in% duplicate_abstracts$abstract) |>
-  select(block, source, title, doc_type, abstract) |>
+  select(source, title, doc_type, abstract) |>
   left_join(duplicate_abstracts, by = "abstract") |>
-  arrange(desc(n), abstract, block)
+  arrange(desc(n), abstract)
 
 duplicate_abstract_cases
 ```
 
-## Vergleich verschiedener Duplikaterkennungs-Algorithmen
+## Comparison of deduplication methods
+
+This section compares the method used here (exact title plus DOI) with two
+simpler methods that look at the title only. It reports how many records each
+method would treat as duplicates. A higher number is **not** better: what
+matters is that different papers are never merged, which the tests in the last
+section verify.
 
 ```{r}
-# Vergleicht mehrere Distanzmasse, die find_duplicates() fuer den Titelabgleich
-# nutzen kann:
-# - "exact": keine Unschaerfe, Titel muessen (nach to_lower/rm_punctuation)
-#   exakt gleich sein -- dient als Untergrenze/Baseline.
-# - "string_osa": Optimal String Alignment (eingeschraenkte Damerau-Levenshtein-
-#   Distanz) -- zaehlt Einfuegen/Loeschen/Ersetzen/Vertauschen benachbarter
-#   Zeichen. Der bisher im Skript verwendete Standard.
-# - "string_jw": Jaro-Winkler -- unschaerfer Aehnlichkeitswert, der uebereinstimmende
-#   Anfaenge staerker gewichtet als Abweichungen am Ende. Gut geeignet, wenn Titel
-#   vorne identisch sind, aber z.B. ein Untertitel fehlt/abweicht.
-# - "fingerprint": token-basiert -- zerlegt den Titel in Woerter, sortiert und
-#   dedupliziert sie, vergleicht dann die "Fingerabdruecke". Erkennt Duplikate
-#   auch bei vertauschter Wortreihenfolge, ist aber unempfindlich gegenueber
-#   Tippfehlern innerhalb eines Wortes.
+# The two title-only methods of synthesisr::find_duplicates():
+# - "exact": titles must be identical after lower-casing and removing
+#   punctuation. Merges different works that share a title ("Introduction").
+# - "string_osa": fuzzy matching that tolerates up to 5 character changes,
+#   whatever the length of the title. Used in an earlier version of this script;
+#   additionally merges different short titles. Takes about 90 seconds.
+#
+# For each method this function runs the duplicate search on the titles, times
+# it, and records how many distinct papers remain and how many records count as
+# duplicates. If a method fails, that is recorded instead of stopping.
 compare_dedup_methods <- function(titles, methods) {
   n_total <- length(titles)
   results <- vector("list", length(methods))
@@ -837,112 +1262,44 @@ compare_dedup_methods <- function(titles, methods) {
 
     if (is.null(matches)) {
       results[[i]] <- tibble(method = method, n_total = n_total, n_unique = NA_integer_,
-                              n_duplicates_removed = NA_integer_, laufzeit_s = elapsed,
-                              status = "Fehler / nicht unterstuetzt")
+                              n_duplicates_removed = NA_integer_, runtime_s = elapsed,
+                              status = "error / not supported")
     } else {
       n_unique <- length(unique(matches))
       results[[i]] <- tibble(method = method, n_total = n_total, n_unique = n_unique,
-                              n_duplicates_removed = n_total - n_unique, laufzeit_s = elapsed,
+                              n_duplicates_removed = n_total - n_unique, runtime_s = elapsed,
                               status = "OK")
     }
   }
   bind_rows(results)
 }
 
-dedup_methods_to_test <- c("exact", "string_osa", "string_jw", "fingerprint")
+dedup_methods_to_test <- c("exact", "string_osa")
 
-dedup_comparison_b12 <- compare_dedup_methods(papers_combined_b12$title, dedup_methods_to_test) |>
-  mutate(block = "B12", .before = 1)
-dedup_comparison_b13 <- compare_dedup_methods(papers_combined_b13$title, dedup_methods_to_test) |>
-  mutate(block = "B13", .before = 1)
-
-dedup_comparison <- bind_rows(dedup_comparison_b12, dedup_comparison_b13)
+# Results of the two title-only methods, plus one row for the method actually
+# used in this script (taken from the result computed above)
+dedup_comparison <- bind_rows(
+  compare_dedup_methods(papers_combined$title, dedup_methods_to_test),
+  tibble(method = "exact title + DOI (used)", n_total = nrow(papers_combined),
+         n_unique = nrow(papers_dedup), n_duplicates_removed = nrow(papers_combined) - nrow(papers_dedup),
+         runtime_s = NA_real_, status = "OK")
+)
 dedup_comparison
 
+# Bar chart: number of duplicates found per method
 dedup_comparison_plot_data <- dedup_comparison |>
   filter(status == "OK") |>
-  mutate(method = fct_reorder(method, n_duplicates_removed, .fun = sum))
+  mutate(method = fct_reorder(method, n_duplicates_removed))
 
-ggplot(dedup_comparison_plot_data, aes(x = method, y = n_duplicates_removed, fill = block)) +
-  geom_col(position = position_dodge(width = 0.7), width = 0.6) +
-  geom_text(aes(label = n_duplicates_removed),
-            position = position_dodge(width = 0.7), hjust = -0.15, size = 3.3, color = "#1F2937") +
+ggplot(dedup_comparison_plot_data, aes(x = method, y = n_duplicates_removed)) +
+  geom_col(fill = "#2563EB", width = 0.6) +
+  geom_text(aes(label = n_duplicates_removed), hjust = -0.15, size = 3.5, color = "#1F2937") +
   coord_flip(clip = "off") +
   scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
-  scale_fill_manual(values = c("B12" = "#2563EB", "B13" = "#F59E0B")) +
   labs(
-    title = "Vergleich der Duplikaterkennungs-Algorithmen",
-    subtitle = "Anzahl erkannter Duplikate je Methode, Titelabgleich",
-    x = NULL, y = "Erkannte Duplikate", fill = NULL
-  ) +
-  theme_minimal(base_size = 12) +
-  theme(
-    panel.grid.major.y = element_blank(),
-    panel.grid.minor = element_blank(),
-    plot.title = element_text(face = "bold"),
-    legend.position = "top"
-  )
-```
-
-## Ueberlappung B12 vs. B13
-
-```{r}
-# Ueberlappungskoeffizient (Szymkiewicz-Simpson: gemeinsame Titel / Groesse der
-# kleineren Menge) je Quelle sowie fuer den kombinierten, deduplizierten
-# Gesamtdatensatz. Im Gegensatz zu Jaccard (.../Vereinigungsmenge) wird der Wert
-# hier nicht durch die groessere Menge verwaesert, wenn B12 und B13 sehr
-# unterschiedlich groß sind. Unscharfer Titelabgleich wie beim Dedup oben
-# (Jaro-Winkler, Schwelle 0.9).
-compute_overlap <- function(titles_a, titles_b, threshold = 0.9) {
-  a <- str_squish(str_to_lower(titles_a))
-  b <- str_squish(str_to_lower(titles_b))
-  a <- a[!is.na(a) & a != ""]
-  b <- b[!is.na(b) & b != ""]
-
-  matched <- logical(length(a))
-  for (i in seq_along(a)) {
-    sims <- stringdist::stringsim(a[i], b, method = "jw")
-    matched[i] <- length(sims) > 0 && max(sims, na.rm = TRUE) >= threshold
-  }
-
-  n_overlap <- sum(matched)
-  n_min <- min(length(a), length(b))
-  tibble(
-    n_b12 = length(a),
-    n_b13 = length(b),
-    n_overlap = n_overlap,
-    overlap_pct = if (n_min > 0) 100 * n_overlap / n_min else NA_real_
-  )
-}
-
-sources <- sort(unique(c(papers_combined_b12$source, papers_combined_b13$source)))
-
-overlap_rows <- vector("list", length(sources) + 1)
-for (i in seq_along(sources)) {
-  src <- sources[i]
-  titles_b12 <- papers_combined_b12$title[papers_combined_b12$source == src]
-  titles_b13 <- papers_combined_b13$title[papers_combined_b13$source == src]
-  overlap_rows[[i]] <- compute_overlap(titles_b12, titles_b13) |> mutate(category = src, .before = 1)
-}
-
-overlap_rows[[length(sources) + 1]] <- compute_overlap(papers_b12_dedup$title, papers_b13_dedup$title) |>
-  mutate(category = "kombiniert (dedupliziert)", .before = 1)
-
-overlap_summary <- bind_rows(overlap_rows)
-overlap_summary
-
-overlap_plot_data <- overlap_summary |>
-  mutate(category = fct_reorder(category, overlap_pct))
-
-ggplot(overlap_plot_data, aes(x = category, y = overlap_pct)) +
-  geom_col(fill = "#2563EB", width = 0.65) +
-  geom_text(aes(label = sprintf("%.1f%%", overlap_pct)), hjust = -0.15, size = 3.5, color = "#1F2937") +
-  coord_flip(clip = "off") +
-  scale_y_continuous(limits = c(0, max(overlap_plot_data$overlap_pct, na.rm = TRUE) * 1.15), expand = c(0, 0)) +
-  labs(
-    title = "Überlappung zwischen B12- und B13-Suche",
-    subtitle = "Anteil gemeinsamer Titel je Quelle sowie im deduplizierten Gesamtdatensatz",
-    x = NULL, y = "Überlappung (%)"
+    title = "Comparison of deduplication methods",
+    subtitle = "Number of records treated as duplicates, by method",
+    x = NULL, y = "Duplicates found"
   ) +
   theme_minimal(base_size = 12) +
   theme(
@@ -950,4 +1307,439 @@ ggplot(overlap_plot_data, aes(x = category, y = overlap_pct)) +
     panel.grid.minor = element_blank(),
     plot.title = element_text(face = "bold")
   )
+```
+
+## Tests and plausibility checks
+
+This section checks the pipeline automatically. It does not change any data.
+The outcome is the table `test_results` with one row per check:
+
+-   **PASS**: the check is satisfied.
+-   **FAIL**: something is wrong and needs to be fixed.
+-   **NOTE**: not an error, but something a person should look at. The detail
+    column names the table that lists the affected records.
+
+The checks come in five groups: (1) each helper function is tried on a small
+made-up example with a known correct answer; (2) the data as read; (3) the
+structure of the deduplication result; (4) the quality of the deduplication,
+judged independently by the DOI; (5) the exclusion by document type and the
+exported files.
+
+```{r}
+# The table that collects the results. All checks are run even if one fails, so
+# that the complete picture is available at the end.
+test_results <- tibble(test = character(), status = character(), detail = character())
+
+# check() runs one check and adds a row to test_results.
+#   test       what is being checked (a sentence that should be true)
+#   condition  the check itself; TRUE means passed
+#   detail     optional extra information, e.g. how many records are affected
+#   level      what to record if the check is not satisfied: "FAIL" (default)
+#              or "NOTE" for checks that only point out something to review
+# If the check itself stops with an error, that counts as a failure and the
+# remaining checks still run.
+check <- function(test, condition, detail = "", level = "FAIL") {
+  outcome <- tryCatch(
+    if (isTRUE(condition)) "PASS" else level,
+    error = function(e) paste0("FAIL (error: ", conditionMessage(e), ")")
+  )
+  test_results <<- bind_rows(test_results, tibble(test = test, status = outcome, detail = as.character(detail)))
+  invisible(outcome == "PASS")
+}
+
+# ---- 1) Unit tests of the helper functions (small, made-up inputs) -----------
+# Pattern: identical(function(example input), expected output)
+
+check("flatten_col: a list column becomes text",
+      identical(flatten_col(list(c("a", "b"), "c")), c("a; b", "c")))
+
+check("coalesce_cols: falls back to the next candidate column record by record",
+      identical(coalesce_cols(tibble(a = c("x", NA, ""), b = c("1", "2", "3")), c("a", "b")), c("x", "2", "3")))
+
+check("coalesce_cols: a column that does not exist gives NA instead of an error",
+      identical(coalesce_cols(tibble(a = "x"), c("does_not_exist")), NA_character_))
+
+check("extract_doi_from_m1: finds the DOI in a mixed M1 field",
+      identical(extract_doi_from_m1(tibble(M1 = list(c("1-27", "eng", "10.1/abc"), "ger"))), c("10.1/abc", NA)))
+
+check("extract_psyndex_doctype: takes the type code, not the free text; column is called 'notes'",
+      identical(extract_psyndex_doctype(tibble(notes = list(c("Original als Buch erschienen.", "MONO ; DISS"), "ARTIKEL", "nur Freitext."))),
+                c("MONO ; DISS", "ARTIKEL", NA)))
+
+check("extract_tagged_value: the label in front is removed",
+      identical(extract_tagged_value(tibble(M3 = list("Datenbank: TEMA, WTI AG", "ohne Praefix")), "M3", "^Datenbank:\\s*"),
+                c("TEMA, WTI AG", NA)))
+
+check("clean_placeholder_abstracts: a placeholder becomes NA",
+      identical(clean_placeholder_abstracts(tibble(abstract = c("[No abstract available]", "real")))$abstract, c(NA, "real")))
+
+check("drop_empty_records: records with a missing or empty title are removed",
+      nrow(suppressMessages(drop_empty_records(tibble(source = "s", title = c("a", NA, ""))))) == 1)
+
+# Guards against the header problem described at read_fis_csv(): with AND
+# without a leading empty line, the header must be recognised and the first
+# record must remain a record. Two small test files are written for this.
+fis_tmp_a <- tempfile(fileext = ".csv")
+fis_tmp_b <- tempfile(fileext = ".csv")
+writeLines(c("FIS_ACN;TIT", "1;Titel A"), fis_tmp_a)
+writeLines(c("", "FIS_ACN;TIT", "1;Titel A"), fis_tmp_b)
+check("read_fis_csv: header without a leading empty line", {
+  fis_a <- suppressMessages(read_fis_csv(fis_tmp_a))
+  identical(names(fis_a), c("FIS_ACN", "TIT")) && nrow(fis_a) == 1
+})
+check("read_fis_csv: header with a leading empty line", {
+  fis_b <- suppressMessages(read_fis_csv(fis_tmp_b))
+  identical(names(fis_b), c("FIS_ACN", "TIT")) && nrow(fis_b) == 1
+})
+
+# Guards against the doubled TY line (PSYNDEX): a test file with two records,
+# the second of which has two TY lines. Both records must be read.
+ris_tmp <- tempfile(fileext = ".ris")
+writeLines(c("TY  - JOUR", "AU  - Eins, A", "T1  - Erster Titel", "PY  - 2020", "ER  - ", "",
+             "TY  - BOOK", "TY  - THES", "AU  - Zwei, B", "T1  - Zweiter Titel", "PY  - 2021", "ER  - "), ris_tmp)
+check("read_ris_repaired: a doubled TY line does not swallow a record",
+      nrow(read_ris_repaired(ris_tmp)) == 2)
+
+check("decode_html_entities: named and numeric codes",
+      identical(decode_html_entities(c("Students&apos; &quot;views&quot; &amp; Durguno&#287;lu", "p < .05", NA)),
+                c("Students' \"views\" & Durgunoğlu", "p < .05", NA)))
+
+check("decode_html_entities: codes that were encoded twice",
+      identical(decode_html_entities("&amp;quot;thick solidarity&amp;quot; M&agrave;&#039;d&iacute;"),
+                "\"thick solidarity\" Mà'dí"))
+
+check("normalize_doi: link prefix, upper/lower case, several DOIs in one field",
+      identical(normalize_doi("https://dx.doi.org/10.1/ABC"), "10.1/abc") &&
+        identical(normalize_doi("10.1/a; 10.2/b"), c("10.1/a", "10.2/b")) &&
+        length(normalize_doi(NA)) == 0)
+
+check("normalize_doi: a semicolon inside a DOI does not cut it short; stray spaces are removed",
+      identical(normalize_doi("10.1002/(SICI)1522-2683(19990601)20:7<1365::AID-ELPS1365>3.0.CO;2-P"),
+                "10.1002/(sici)1522-2683(19990601)20:7<1365::aid-elps1365>3.0.co;2-p") &&
+        identical(normalize_doi("10.15826 / izv2.2022.24.3.050"), "10.15826/izv2.2022.24.3.050"))
+
+check("title_key: accents, punctuation, upper/lower case, spacing",
+      identical(title_key(c("Exporting Exile on TV Martí.", "exporting  exile on TV Marti")),
+                rep("exporting exile on tv marti", 2)))
+
+# dedup_title_doi() on a made-up table of 15 records that triggers every rule
+# once. The comment after each line says which records (by position) it covers.
+dedup_fixture <- tibble(
+  source = c(rep("scopus", 13), "wos", "scopus"),
+  title = c("Introduction", "Introduction", "Introduction",                    # 1-3: same title, 2 DOIs + 1 without
+            "Fraud.", "Rumor.",                                                # 4-5: different short titles
+            "Same Title Here For Testing", "same title here, for testing!",    # 6-7: same title, same DOI
+            "Ein deutscher Titel ueber Migration",                             # 8-9: same DOI, one title contains the other
+            "An English Title About Migration; [Ein deutscher Titel ueber Migration]",
+            "Ein ganzes Buch ueber Gefluechtete", "Kapitel sieben: Falschnachrichten", # 10-11: book DOI, ONE database
+            "Titel ohne jede DOI", "Titel ohne jede DOI",                      # 12-13: same title, no DOI
+            "Money and gold for the army", "Dinero y oro para el ejercito"),   # 14-15: translation, TWO databases
+  doi = c("10.1/a", "10.1/b", NA,
+          NA, NA,
+          "10.1/c", "https://doi.org/10.1/C",
+          "10.1/d", "10.1/d",
+          "10.1/e", "10.1/e",
+          NA, NA,
+          "10.1/f", "10.1/f")
+)
+dedup_fixture_result <- suppressMessages(dedup_title_doi(dedup_fixture))
+# fx[i] is the cluster number of record i; equal numbers mean "merged"
+fx <- dedup_fixture_result$matches
+
+check("dedup_title_doi: same title with different DOIs stays apart (DOI veto)", fx[1] != fx[2])
+check("dedup_title_doi: with several DOIs, a record without a DOI is assigned to none of them",
+      fx[3] != fx[1] && fx[3] != fx[2])
+check("dedup_title_doi: different short titles stay apart", fx[4] != fx[5])
+check("dedup_title_doi: same title + same DOI is merged", fx[6] == fx[7])
+check("dedup_title_doi: same DOI + one title contained in the other is merged", fx[8] == fx[9])
+check("dedup_title_doi: book + chapter with the book's DOI (one database) stays apart and is listed in $review",
+      fx[10] != fx[11] && identical(unique(dedup_fixture_result$review$doi), "10.1/e"))
+check("dedup_title_doi: same title without any DOI is merged", fx[12] == fx[13])
+check("dedup_title_doi: same DOI + translated title (two databases) is merged", fx[14] == fx[15])
+check("dedup_title_doi: total number of clusters in the test table", length(unique(fx)) == 11)
+
+# ---- 2) Reading and table layout ---------------------------------------------
+
+# Number of records read per database
+source_sizes <- c(ebsco = nrow(papers_ebsco), fis = nrow(papers_fis), id_tecfinder = nrow(papers_id),
+                  psyndex = nrow(papers_psyndex), wos = nrow(papers_wos), scopus = nrow(papers_sco))
+
+check("Every database delivers records", all(source_sizes > 0), paste(names(source_sizes), source_sizes, collapse = ", "))
+
+check("No database loses more than 1% of its records when standardising (missing titles)",
+      all(as.numeric(table(papers_combined$source)[names(source_sizes)]) >= 0.99 * source_sizes),
+      sprintf("%d read, %d in papers_combined", sum(source_sizes), nrow(papers_combined)))
+
+check("papers_combined has exactly the expected columns",
+      identical(names(papers_combined), c("source", "title", "authors", "abstract", "doi", "database", "doc_type",
+                                          "year", "journal", "volume", "issue", "start_page", "end_page")))
+
+all_character <- TRUE
+for (col in names(papers_combined)) {
+  if (!is.character(papers_combined[[col]])) all_character <- FALSE
+}
+check("All columns of papers_combined are text", all_character)
+
+check("No empty titles before deduplication", !any(is.na(papers_combined$title) | papers_combined$title == ""))
+
+check("No known placeholder abstract left", !any(papers_combined$abstract %in% known_placeholder_abstracts))
+
+# Very short "abstracts" are almost always further placeholders
+n_short_abstracts <- sum(!is.na(papers_combined$abstract) & nchar(papers_combined$abstract) < 60)
+check("No suspiciously short abstracts (< 60 characters)", n_short_abstracts == 0, n_short_abstracts)
+
+# HTML codes (&apos; &quot; &#287; ...) that survived the cleaning would keep a
+# title from matching the clean version of the same title from another
+# database. Count, per database, the titles and abstracts that still contain one.
+entity_pattern <- "&(#[0-9]+|#x[0-9A-Fa-f]+|[A-Za-z]{2,8});"
+entity_cases <- papers_combined |>
+  mutate(in_title = str_detect(coalesce(title, ""), entity_pattern),
+         in_abstract = str_detect(coalesce(abstract, ""), entity_pattern)) |>
+  filter(in_title | in_abstract) |>
+  group_by(source) |>
+  summarise(n_title = sum(in_title), n_abstract = sum(in_abstract), .groups = "drop")
+check("No HTML codes left in titles/abstracts", nrow(entity_cases) == 0,
+      if (nrow(entity_cases) == 0) "" else
+        paste0(entity_cases$source, ": ", entity_cases$n_title, " titles, ", entity_cases$n_abstract, " abstracts", collapse = "; "))
+
+# ---- 3) Structure of the deduplication result --------------------------------
+
+# cluster_id: the cluster number of every record in papers_combined
+cluster_id <- as.numeric(papers_dedup_matches)
+
+check("There is one cluster number per record", length(cluster_id) == nrow(papers_combined))
+
+# source / doc_type / doi in papers_dedup come from cluster_fields(), not from
+# the "longest value" merge. First on a made-up example of three records in two
+# clusters ...
+check("cluster_fields: all databases, all types, DOIs as links", {
+  cf <- cluster_fields(
+    tibble(source = c("wos", "scopus", "wos"), doc_type = c("Article", "Editorial Material", NA),
+           doi = c("10.1/ABC", "https://dx.doi.org/10.1/abc", NA)),
+    c(1, 1, 2)
+  )
+  identical(cf$source, c("scopus + wos", "wos")) && identical(cf$n_sources, c(2L, 1L)) &&
+    identical(cf$doc_type, c("Article | Editorial Material", NA)) &&
+    identical(cf$doi, c("https://doi.org/10.1/abc", NA))
+})
+
+# ... then on the real data: recount the databases per cluster and compare
+check("papers_dedup$source names every database the paper was found in", {
+  n_sources_check <- as.integer(tapply(papers_combined$source, cluster_id, function(x) length(unique(x))))
+  identical(n_sources_check, papers_dedup$n_sources) &&
+    all(str_count(papers_dedup$source, fixed(" + ")) + 1 == papers_dedup$n_sources)
+})
+
+doi_parts <- unlist(str_split(papers_dedup$doi[!is.na(papers_dedup$doi)], "; "))
+check("Every DOI in papers_dedup is a link (https://doi.org/10...)",
+      all(str_starts(doi_parts, fixed("https://doi.org/10."))), sprintf("%d links", length(doi_parts)))
+check("One result row per cluster", nrow(papers_dedup) == length(unique(cluster_id)))
+check("n_duplicates adds up to the number of records read", sum(papers_dedup$n_duplicates) == nrow(papers_combined))
+check("Deduplication loses no existing abstract",
+      validate_no_abstract_loss(papers_combined, papers_dedup, papers_dedup_matches)$n_missing_in_result == 0)
+
+# ---- 4) Quality of the deduplication: the DOI as an independent yardstick ----
+
+# Both kinds of error (missed duplicates, wrongly merged papers) are counted
+# here from the DOIs, independently of the code in dedup_title_doi().
+# doi_long: one row per (record, DOI) pair, with the record's cluster number.
+doi_row <- vector("list", nrow(papers_combined))
+for (i in seq_len(nrow(papers_combined))) {
+  doi_row[[i]] <- normalize_doi(papers_combined$doi[i])
+}
+doi_long <- tibble(
+  row = rep(seq_along(doi_row), lengths(doi_row)),
+  doi = unlist(doi_row)
+) |>
+  mutate(cluster = cluster_id[row])
+
+check("No cluster that has a DOI loses it in the result",
+      identical(sort(unique(as.integer(doi_long$cluster))), which(!is.na(papers_dedup$doi))))
+
+# papers_clustered: the original records with row number, cluster number and
+# title comparison key added
+papers_clustered <- papers_combined |>
+  mutate(row = row_number(), cluster = cluster_id, title_norm = title_key(title))
+
+# 4a) Missed duplicates: the same DOI in more than one cluster.
+# dedup_title_doi() allows this only when one database lists the DOI under
+# different titles (book + chapter with the book's DOI). It is therefore a NOTE
+# for review, not an error. The same cases are in doi_review_cases.
+split_dois <- doi_long |>
+  distinct(doi, cluster) |>
+  count(doi, name = "n_cluster") |>
+  filter(n_cluster > 1)
+
+doi_split_cases <- doi_long |>
+  filter(doi %in% split_dois$doi) |>
+  left_join(papers_clustered |> select(row, source, title, doc_type), by = "row") |>
+  arrange(doi, cluster) |>
+  select(doi, cluster, source, title, doc_type)
+
+check("No DOI is spread over several clusters (review by hand)",
+      nrow(split_dois) == 0, sprintf("%d DOIs affected -> doi_split_cases", nrow(split_dois)),
+      level = "NOTE")
+
+# 4b) Wrongly merged: a cluster whose records have no DOI in common. Because
+# the merge keeps the longest value per COLUMN, such a cluster would become a
+# mixed record (title of paper A, abstract of paper B, DOI of paper C).
+# For each cluster: is there a DOI shared by all of its records that have one?
+doi_conflicts <- doi_long |>
+  group_by(cluster) |>
+  mutate(n_rows_with_doi = n_distinct(row)) |>
+  group_by(cluster, doi) |>
+  summarise(n_rows_sharing = n_distinct(row), n_rows_with_doi = first(n_rows_with_doi), .groups = "drop") |>
+  group_by(cluster) |>
+  summarise(conflict = max(n_rows_sharing) < first(n_rows_with_doi), .groups = "drop") |>
+  filter(conflict)
+
+doi_conflict_cases <- papers_clustered |>
+  filter(cluster %in% doi_conflicts$cluster) |>
+  arrange(cluster) |>
+  select(cluster, source, title, doi, doc_type)
+
+check("No cluster contains conflicting DOIs (wrongly merged)",
+      nrow(doi_conflicts) == 0, sprintf("%d clusters affected -> doi_conflict_cases", nrow(doi_conflicts)))
+
+# 4c) Different titles may end up in the same cluster only through a shared DOI
+# (rule 3, e.g. "The fraudulent family" + "The fraudulent family: US refugee
+# admissions, ..."). A cluster with different titles and NO shared DOI would be
+# a fuzzy title merge of the kind the earlier method produced.
+clusters_with_shared_doi <- doi_long |>
+  distinct(cluster, row, doi) |>
+  count(cluster, doi) |>
+  filter(n > 1) |>
+  pull(cluster)
+
+mixed_title_merges <- papers_clustered |>
+  group_by(cluster) |>
+  summarise(n_titles = n_distinct(title_norm), .groups = "drop") |>
+  filter(n_titles > 1, !(cluster %in% clusters_with_shared_doi))
+
+mixed_title_cases <- papers_clustered |>
+  filter(cluster %in% mixed_title_merges$cluster) |>
+  arrange(cluster) |>
+  select(cluster, source, title, doi)
+
+check("Different titles are merged only when they share a DOI",
+      nrow(mixed_title_merges) == 0, sprintf("%d clusters affected -> mixed_title_cases", nrow(mixed_title_merges)))
+
+# 4d) Records with the same title and NO DOI at all are merged (rule 2). For
+# generic titles ("Editorial", "Reviews") these could still be different texts.
+# Merged records with a short title (up to 30 characters) and no DOI are listed
+# for review.
+no_doi_merges <- papers_clustered |>
+  group_by(cluster) |>
+  filter(n() > 1, all(!str_detect(coalesce(doi, ""), "10[.]"))) |>
+  ungroup() |>
+  arrange(cluster) |>
+  select(cluster, source, title, doc_type)
+short_no_doi_merges <- no_doi_merges |> filter(nchar(title) <= 30)
+check("No merged short titles without any DOI (review by hand)",
+      nrow(short_no_doi_merges) == 0,
+      sprintf("%d records -> short_no_doi_merges", nrow(short_no_doi_merges)), level = "NOTE")
+
+# ---- 5) Exclusion by document type and exported files ------------------------
+
+# The rule "exclude only if all databases agree" is recomputed here
+# independently of the code in step 5. For each cluster that has at least one
+# document type:
+#   any_excluded  does some record report an excluded type?
+#   any_kept      does some record report an admissible type?
+#   excluded      was the paper actually excluded?
+doc_type_check <- papers_clustered |>
+  filter(!is.na(doc_type), doc_type != "") |>
+  group_by(cluster) |>
+  summarise(any_excluded = any(doc_type %in% excluded_doc_types),
+            any_kept = any(!(doc_type %in% excluded_doc_types)), .groups = "drop") |>
+  mutate(excluded = papers_dedup$exclude_doc_type[cluster])
+
+# Clusters in which the databases disagree (for review)
+doc_type_conflict_cases <- papers_clustered |>
+  filter(cluster %in% doc_type_check$cluster[doc_type_check$any_excluded & doc_type_check$any_kept]) |>
+  arrange(cluster) |>
+  select(cluster, source, title, doc_type)
+
+check("No paper is excluded that one database gives an admissible type",
+      !any(doc_type_check$any_kept & doc_type_check$excluded),
+      sprintf("%d clusters where databases disagree -> doc_type_conflict_cases",
+              sum(doc_type_check$any_excluded & doc_type_check$any_kept)))
+
+check("Every paper with a unanimously excluded type is excluded",
+      all(doc_type_check$excluded[!doc_type_check$any_kept]))
+
+check("Papers without any document type are not excluded",
+      !any(papers_dedup$exclude_doc_type[!(seq_len(nrow(papers_dedup)) %in% doc_type_check$cluster)]))
+
+check("papers_final contains no excluded paper", !any(papers_final$exclude_doc_type))
+
+# Combined types ("Letter; Early Access") are not caught by comparing the whole
+# text with the exclusion list. Split every type at ";" and look for parts that
+# are on the list.
+all_doc_types <- unique(papers_combined$doc_type[!is.na(papers_combined$doc_type)])
+hidden_excluded <- character(0)
+for (dt in setdiff(all_doc_types, excluded_doc_types)) {
+  tokens <- str_trim(str_split(dt, ";")[[1]])
+  if (any(tokens %in% excluded_doc_types)) hidden_excluded <- c(hidden_excluded, dt)
+}
+check("No combined document type hides an excluded type",
+      length(hidden_excluded) == 0, paste(hidden_excluded, collapse = " | "))
+
+# An entry of the exclusion list that never occurs in the data may be misspelt
+unused_exclusions <- setdiff(excluded_doc_types, papers_combined$doc_type)
+check("Every entry of excluded_doc_types occurs in the data (protection against typos)",
+      length(unused_exclusions) == 0, paste(unused_exclusions, collapse = " | "), level = "NOTE")
+
+check("papers_final: title and abstract present for every record",
+      !any(is.na(papers_final$title) | papers_final$title == "" | is.na(papers_final$abstract) | papers_final$abstract == ""))
+
+check("papers_final is a subset of papers_dedup",
+      nrow(papers_final) <= nrow(papers_dedup) && all(papers_final$title %in% papers_dedup$title))
+
+# RIS export for Covidence: the file that was written is read back in as plain
+# lines and compared with papers_final. ris_tags holds the first six characters
+# of every line, i.e. the tag including the separator ("TY  - ").
+check("record_id is unique", !any(duplicated(papers_dedup$record_id)))
+
+ris_lines <- readLines(papers_final_ris_path, encoding = "UTF-8", warn = FALSE)
+ris_lines <- str_remove(ris_lines, "\r$")
+ris_tags <- str_sub(ris_lines, 1, 6)
+
+check("RIS: one record (TY ... ER) per row of papers_final",
+      sum(ris_tags == "TY  - ") == nrow(papers_final) && sum(ris_tags == "ER  - ") == nrow(papers_final),
+      sprintf("%d TY, %d ER, %d expected", sum(ris_tags == "TY  - "), sum(ris_tags == "ER  - "), nrow(papers_final)))
+
+check("RIS: every record has a title, an abstract and a record_id",
+      sum(ris_tags == "TI  - ") == nrow(papers_final) && sum(ris_tags == "AB  - ") == nrow(papers_final) &&
+        setequal(str_sub(ris_lines[ris_tags == "AN  - "], 7), papers_final$record_id))
+
+check("RIS: every paper with a DOI in papers_final has a DO line",
+      sum(ris_tags == "DO  - ") == sum(!is.na(papers_final$doi)),
+      sprintf("%d DO lines, %d records with a DOI", sum(ris_tags == "DO  - "), sum(!is.na(papers_final$doi))))
+
+check("RIS: no line without a valid tag (line break inside a field?)",
+      all(ris_lines == "" | str_detect(ris_lines, "^[A-Z][A-Z0-9]  - ")),
+      sum(!(ris_lines == "" | str_detect(ris_lines, "^[A-Z][A-Z0-9]  - "))))
+
+# Without year and journal a record is hard to identify in Covidence
+check("papers_final: year present for at least 95%", mean(!is.na(papers_final$year)) >= 0.95,
+      sprintf("%.1f%%", 100 * mean(!is.na(papers_final$year))), level = "NOTE")
+check("papers_final: journal/source present for at least 90%", mean(!is.na(papers_final$journal)) >= 0.90,
+      sprintf("%.1f%%", 100 * mean(!is.na(papers_final$journal))), level = "NOTE")
+
+# ---- Result ------------------------------------------------------------------
+
+# Print the full table of checks and a one-line summary. If any check failed, a
+# warning names the failed checks.
+print(test_results, n = Inf)
+is_failure <- str_starts(test_results$status, "FAIL")
+message(sprintf("%d of %d checks passed, %d notes, %d failed",
+                 sum(test_results$status == "PASS"), nrow(test_results),
+                 sum(test_results$status == "NOTE"), sum(is_failure)))
+if (any(is_failure)) {
+  warning("Failed: ", paste(test_results$test[is_failure], collapse = "; "))
+}
+
+# For the record: the R version and package versions this run used
+sessionInfo()
 ```
