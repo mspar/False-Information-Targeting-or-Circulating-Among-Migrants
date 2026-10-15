@@ -10,13 +10,14 @@ editor_options:
 
 This script prepares the literature search results of a systematic review on
 migration and disinformation for screening. It takes the raw files exported
-from six literature databases and turns them into one clean list of papers, in
+from nine literature databases and turns them into one clean list of papers, in
 which every paper appears only once.
 
 The steps, in the order in which they run:
 
-1.  **Read** the export files of the six databases (EBSCO, FIS, TecFinder,
-    PSYNDEX, Web of Science, Scopus) from the folder `papers/`.
+1.  **Read** the export files of the nine databases from the folder `papers/`:
+    EBSCO, FIS, TecFinder, PSYNDEX, Web of Science, Scopus, IEEE Xplore, PubMed
+    and arXiv. All files were exported on 13 October.
 2.  **Standardise**: every database names its columns differently. All exports
     are brought into the same table layout (title, authors, abstract, DOI,
     year, journal, ...).
@@ -28,11 +29,16 @@ The steps, in the order in which they run:
     similar items that are not research contributions.
 6.  **Remove incomplete records**: drop what has no title or no abstract.
 7.  **Export** the result as a CSV file (complete version) and as a RIS file
-    (for import into the screening tool Covidence).
+    (for import into the screening tool Covidence). An earlier export of six
+    of the databases (24 September) had already been imported into Covidence.
+    Each paper is therefore looked up in that earlier export, and a second RIS
+    file is written that contains only the papers that are new compared with
+    it.
 
 Everything after step 7 is quality control. Those sections only look at the
 data and report on it; they do not change the result:
 
+-   Does the search find a set of papers known to be relevant (benchmark)?
 -   Does the deduplication lose any abstracts?
 -   Where are abstracts missing, before and after deduplication?
 -   Do identical abstract texts occur more than once (a sign of placeholders)?
@@ -164,12 +170,21 @@ read_fis_csv <- function(path) {
   raw_lines <- readLines(path, n = 5, encoding = "UTF-8")
   header_line <- which(str_detect(raw_lines, "FIS_ACN"))[1]
   skip_n <- if (!is.na(header_line)) header_line - 1 else 0
-  read_delim(path, delim = ";", quote = '"', skip = skip_n, col_types = all_text)
+  df <- read_delim(path, delim = ";", quote = '"', skip = skip_n, col_types = all_text)
+
+  # FIS appends a legend to the export (about 40 lines that explain the column
+  # codes, e.g. "AUT     Autor(en)"). These lines have text in the first column
+  # only and are not records, so rows in which every column after the first is
+  # empty are removed. (While reading them, R reports that these lines have
+  # fewer columns than expected; that message can be ignored.)
+  is_legend <- rowSums(!is.na(df[, -1])) == 0
+  if (any(is_legend)) message(sprintf("FIS: %d legend lines at the end of the file ignored", sum(is_legend)))
+  df[!is_legend, ]
 }
 
 # Reads all Web of Science (WoS) files in a folder. WoS limits how many records
 # can be exported at once, so the export consists of several numbered Excel
-# files, e.g. "WOS_B12_24_09_1_1000.xls" (records 1 to 1000).
+# files, e.g. "WOS_B12_13_10_1_1000.xls" (records 1 to 1000).
 # For each file:
 #  1. read it, treating every column as text (otherwise a column that is
 #     numeric in one file and empty in another could not be stacked);
@@ -178,8 +193,9 @@ read_fis_csv <- function(path) {
 #  3. report the result. A mismatch produces a warning rather than stopping, so
 #     that one problematic file does not prevent reading the others;
 #  4. append the records to the overall table.
-read_wos_xls_folder <- function(folder) {
-  files <- list.files(folder, pattern = "\\.xls$", full.names = TRUE)
+read_wos_xls_folder <- function(folder, pattern = "\\.xls$") {
+  files <- list.files(folder, pattern = pattern, full.names = TRUE)
+  if (length(files) == 0) stop("No Web of Science files found in ", folder)
   result <- NULL
 
   for (f in files) {
@@ -205,6 +221,232 @@ read_wos_xls_folder <- function(folder) {
     result <- if (is.null(result)) df else bind_rows(result, df)
   }
   result
+}
+
+# Reads a RIS file line by line, without relying on a package to interpret the
+# tags. Used for IEEE Xplore, whose export is clean (one "TAG  - value" line per
+# piece of information, no wrapped lines).
+#   tags  the two-character RIS tags to keep, e.g. "TI" (title), "AU" (author)
+# Steps:
+#  1. split every line into its tag and its value;
+#  2. a line with the tag "TY" starts a new record, so counting the TY lines
+#     seen so far gives the record number of every line;
+#  3. write each value into the cell (record, tag) of a table. A tag that occurs
+#     several times in one record (AU: one line per author) is joined with "; ".
+# The result has one row per record and one column per requested tag.
+read_ris_simple <- function(path, tags) {
+  lines <- readLines(path, encoding = "UTF-8", warn = FALSE)
+  lines <- str_remove(str_remove(lines, "\r$"), "^\uFEFF")
+  parts <- str_match(lines, "^([A-Z][A-Z0-9])  - ?(.*)$")
+  line_tag <- parts[, 2]
+  line_value <- str_squish(parts[, 3])
+
+  record <- cumsum(!is.na(line_tag) & line_tag == "TY")
+  out <- matrix(NA_character_, nrow = max(record), ncol = length(tags), dimnames = list(NULL, tags))
+
+  for (i in seq_along(lines)) {
+    if (is.na(line_tag[i]) || record[i] == 0 || !(line_tag[i] %in% tags)) next
+    if (line_value[i] == "") next
+    previous <- out[record[i], line_tag[i]]
+    out[record[i], line_tag[i]] <- if (is.na(previous)) line_value[i] else paste(previous, line_value[i], sep = "; ")
+  }
+  as_tibble(out)
+}
+
+# Reads the PubMed search results from two export files that complement each
+# other:
+#  * the CSV export: one row per record with clean fields (PMID, title, authors,
+#    journal, year, DOI and a citation line), but WITHOUT the abstract;
+#  * the "Abstract (text)" export: the abstracts, as free text meant for reading.
+# Both are linked through the PMID, PubMed's identifier of a record.
+#
+# The abstract file has no field labels. Each record is a sequence of paragraphs
+# separated by empty lines: citation, title, authors, author affiliations,
+# sometimes notes ("Comment in", "Erratum in" ...), the abstract, and at the end
+# copyright, DOI, PMID and conflict-of-interest lines. Not every record has all
+# of them. The abstract is therefore found by elimination: every paragraph that
+# can be recognised as something else is set aside, and the first paragraph that
+# remains is the abstract.
+#
+# Returns $data (the CSV rows plus abstract, cleaned author list, volume, issue,
+# first and last page) and $n_abstract_file (number of records found in the
+# abstract file, for checking against the CSV).
+
+# Paragraphs of the abstract file that are recognised by how they begin and are
+# never the abstract. "\u00a9" is the copyright sign.
+pubmed_skip_pattern <- paste0(
+  "^(Author information:|Collaborators?:|Comment (in|on)\\b|Erratum (in|for)\\b|Update (in|of)\\b|",
+  "Republished (in|from)\\b|Retraction (in|of)\\b|Retracted and republished|Expression of concern|",
+  "Summary for patients|Original report in|Corrected and republished|Reprint(ed)? (in|of)\\b|",
+  "Republication of|RETRACTED ARTICLE|\\[Article in |\\[No authors listed\\]|In: |DOI: |PMCID: |PMID: |",
+  "Conflict of interest statement|\u00a9|Copyright|Crown Copyright|Publisher: |Plain Language Summary|\\(c\\) )"
+)
+
+read_pubmed <- function(csv_path, abstract_path) {
+  meta <- read_csv(csv_path, col_types = all_text)
+
+  # 1) Read the abstract file and join its lines into paragraphs (a paragraph
+  #    ends at an empty line)
+  lines <- readLines(abstract_path, encoding = "UTF-8", warn = FALSE)
+  lines <- str_remove(str_remove(lines, "\r$"), "^\uFEFF")
+  paragraphs <- character(0)
+  current <- character(0)
+  for (l in lines) {
+    if (str_trim(l) == "") {
+      if (length(current) > 0) {
+        paragraphs <- c(paragraphs, str_squish(paste(current, collapse = " ")))
+        current <- character(0)
+      }
+    } else {
+      current <- c(current, l)
+    }
+  }
+  if (length(current) > 0) paragraphs <- c(paragraphs, str_squish(paste(current, collapse = " ")))
+
+  # 2) Assign every paragraph to a record. PubMed numbers the records ("1. ",
+  #    "2. ", ...); a paragraph that begins with the next expected number starts
+  #    a new record. The number is removed from the paragraph.
+  record <- integer(length(paragraphs))
+  expected <- 1
+  for (i in seq_along(paragraphs)) {
+    prefix <- paste0(expected, ". ")
+    if (startsWith(paragraphs[i], prefix)) {
+      paragraphs[i] <- str_sub(paragraphs[i], nchar(prefix) + 1)
+      expected <- expected + 1
+    }
+    record[i] <- expected - 1
+  }
+  n_records <- expected - 1
+
+  # 3) For every record: find its PMID, look up the matching CSV row, and pick
+  #    the abstract by elimination
+  pmid <- rep(NA_character_, n_records)
+  abstract <- rep(NA_character_, n_records)
+  for (r in seq_len(n_records)) {
+    record_paragraphs <- paragraphs[record == r]
+
+    # the PMID stands in the paragraph "DOI: ... PMCID: ... PMID: 12345 ..."
+    found <- str_match(record_paragraphs, "^(?:DOI: \\S+ )?(?:PMCID: \\S+ )?PMID: (\\d+)")[, 2]
+    found <- found[!is.na(found)]
+    if (length(found) == 0) next
+    pmid[r] <- found[1]
+
+    csv_row <- match(pmid[r], meta$PMID)
+    if (is.na(csv_row)) next
+    # comparison keys (lower case, no punctuation) of what the CSV says are the
+    # title, the authors and the citation of this record
+    key_title <- title_key(meta$Title[csv_row])
+    key_authors <- title_key(coalesce(meta$Authors[csv_row], ""))
+    key_citation <- title_key(coalesce(meta$Citation[csv_row], ""))
+
+    for (x in record_paragraphs) {
+      # set aside: recognised by its beginning, or too short to be an abstract
+      if (str_detect(x, pubmed_skip_pattern) || nchar(x) < 30) next
+      key_x <- title_key(x)
+      # set aside: the title
+      if (key_x == key_title) next
+      # set aside: the author list (the file adds affiliation numbers "(1)")
+      if (key_authors != "" && title_key(str_remove_all(x, "\\(\\d+\\)")) == key_authors) next
+      # set aside: the citation line (the two files may cut it differently)
+      if (key_citation != "" &&
+          (key_x == key_citation ||
+           (nchar(key_x) > 20 && (startsWith(key_citation, key_x) || startsWith(key_x, key_citation) ||
+                                  endsWith(key_citation, key_x))))) next
+      # the first paragraph left over is the abstract. Old records carry it with
+      # the label "PIP:" in front, which is removed.
+      abstract[r] <- str_remove(x, "^PIP: ")
+      break
+    }
+  }
+
+  # 4) Attach the abstracts to the CSV rows via the PMID
+  meta$abstract <- abstract[match(meta$PMID, pmid)]
+
+  # 5) Authors: the CSV lists them as "Chen X, Giles J, Zhao Y." The rest of the
+  #    script expects ";" between authors.
+  meta$authors_clean <- str_replace_all(str_remove(meta$Authors, "\\.$"), ", ", "; ")
+
+  # 6) Volume, issue and pages are only contained in the citation line, e.g.
+  #    "Lancet. 2022 Dec 3;400(10367):1967-2006. doi: ..." -> volume 400, issue
+  #    10367, pages 1967-2006. Citations without this pattern (books, articles
+  #    not yet assigned to an issue) are left empty.
+  citation_parts <- str_match(meta$Citation,
+                              ";\\s*([A-Za-z0-9 .-]{0,20}?)(?:\\(([^)]{1,30})\\))?:\\s*([A-Za-z0-9-]+)[.;,]")
+  meta$volume <- na_if(str_squish(citation_parts[, 2]), "")
+  meta$issue <- citation_parts[, 3]
+  page_parts <- str_match(citation_parts[, 4], "^([^-]+)(?:-(.+))?$")
+  meta$start_page <- page_parts[, 2]
+  meta$end_page <- page_parts[, 3]
+  # PubMed shortens the last page ("20-2" means 20-22): restore the full number
+  shortened <- !is.na(meta$end_page) & nchar(meta$end_page) < nchar(meta$start_page)
+  meta$end_page[shortened] <- paste0(
+    str_sub(meta$start_page[shortened], 1, nchar(meta$start_page[shortened]) - nchar(meta$end_page[shortened])),
+    meta$end_page[shortened]
+  )
+
+  list(data = meta, n_abstract_file = n_records)
+}
+
+# Reads the arXiv search result. arXiv's search interface (API) returns the
+# records as an XML document in "Atom" format: one <entry> element per paper,
+# containing <title>, <summary> (the abstract), one <author><name> per author,
+# <published> (date of the first version), <id> (the link to the paper) and,
+# where the paper has also appeared in a journal, <arxiv:doi> and
+# <arxiv:journal_ref>.
+# The elements are addressed by their name only ("local-name()"), which makes
+# the reading independent of the namespace prefixes used in the file.
+# Returns $data (one row per paper) and $total_results, the number of hits the
+# file itself reports, for checking that every entry was read.
+read_arxiv_atom <- function(path) {
+  doc <- xml2::read_xml(path)
+
+  # text of the first child element with the given name; NA if there is none
+  child_text <- function(node, name) {
+    xml2::xml_text(xml2::xml_find_first(node, paste0("./*[local-name()='", name, "']")))
+  }
+
+  entries <- xml2::xml_find_all(doc, "//*[local-name()='entry']")
+  n <- length(entries)
+  link <- character(n)
+  title <- character(n)
+  abstract <- character(n)
+  authors <- character(n)
+  published <- character(n)
+  doi <- character(n)
+  journal_ref <- character(n)
+
+  for (i in seq_len(n)) {
+    entry <- entries[[i]]
+    link[i] <- child_text(entry, "id")
+    title[i] <- child_text(entry, "title")
+    abstract[i] <- child_text(entry, "summary")
+    published[i] <- child_text(entry, "published")
+    doi[i] <- child_text(entry, "doi")
+    journal_ref[i] <- child_text(entry, "journal_ref")
+    author_names <- xml2::xml_text(xml2::xml_find_all(entry, "./*[local-name()='author']/*[local-name()='name']"))
+    authors[i] <- paste(str_squish(author_names), collapse = "; ")
+  }
+
+  # arXiv identifier without the address and the version, e.g. "2606.01475"
+  arxiv_id <- str_remove(str_remove(link, "^https?://arxiv\\.org/abs/"), "v\\d+$")
+
+  data <- tibble(
+    arxiv_id = arxiv_id,
+    title = title,
+    authors = authors,
+    abstract = abstract,
+    # only papers that also appeared elsewhere have a DOI here; see the note on
+    # preprints where this function is used
+    doi = doi,
+    year = str_sub(published, 1, 4),
+    # the journal reference if there is one, otherwise "arXiv:<identifier>", so
+    # that the paper can be found from the exported record
+    journal = coalesce(na_if(str_squish(journal_ref), ""), paste0("arXiv:", arxiv_id)),
+    doc_type = "Preprint"
+  )
+
+  total_results <- as.integer(xml2::xml_text(xml2::xml_find_first(doc, "//*[local-name()='totalResults']")))
+  list(data = data, total_results = total_results)
 }
 
 # ---- Standardising -----------------------------------------------------------
@@ -757,18 +999,22 @@ write_ris_covidence <- function(df, path) {
 
 ## Steps 1 to 4: Read, standardise, clean and deduplicate
 
-This section does the main work. It reads the six exports, brings them into the
+This section does the main work. It reads the nine exports, brings them into the
 common layout, stacks them into one table (`papers_combined`), cleans the text,
 and merges duplicates. The result is `papers_dedup`, with one row per paper.
 
 ```{r}
 # Which search this run refers to. The export files carry these two labels in
-# their names (e.g. "EBSCO_B12_24_09.csv"): the search block and the export date
-# (24 September).
+# their names (e.g. "EBSCO_B12_13_10.csv"): the search block and the export date
+# (13 October).
 block <- "B12"
-stamp <- "24_09"
+stamp <- "13_10"
+# An earlier export of six of the databases, made on 24 September, has already
+# been imported into Covidence. Its label is needed in step 7 to work out which
+# papers of the present run are new compared with it.
+stamp_previous <- "24_09"
 
-# ---- Step 1: read the six exports --------------------------------------------
+# ---- Step 1: read the nine exports -------------------------------------------
 
 # EBSCO: one CSV file
 papers_ebsco <- read_csv(here::here("papers", paste0("EBSCO_", block, "_", stamp, ".csv")), col_types = all_text)
@@ -776,11 +1022,13 @@ papers_ebsco <- read_csv(here::here("papers", paste0("EBSCO_", block, "_", stamp
 # FIS: one CSV file with semicolons (see read_fis_csv() for the header handling)
 papers_fis <- read_fis_csv(here::here("papers", paste0("FIS_", block, "_", stamp, ".csv")))
 
-# TecFinder (folder "ID_..."): several RIS files, read one by one and stacked.
-# Sub-database and document type are stored with a German label in front
-# (M3 "Datenbank: ...", M2 "Dokumenttyp: ..."); the label is removed.
-papers_id_files <- list.files(here::here("papers", paste0("ID_", block, "_", stamp)),
-                               pattern = "\\.ris$", full.names = TRUE)
+# TecFinder: one or several RIS files named "TecFinder_<block>_<date>...ris",
+# read one by one and stacked. Sub-database and document type are stored with a
+# German label in front (M3 "Datenbank: ...", M2 "Dokumenttyp: ..."); the label
+# is removed. stopifnot() halts the script if no such file is found.
+papers_id_files <- list.files(here::here("papers"),
+                               pattern = paste0("^TecFinder_", block, "_", stamp, ".*\\.ris$"), full.names = TRUE)
+stopifnot(length(papers_id_files) > 0)
 papers_id <- read_multi(papers_id_files, read_ris_repaired)
 papers_id$database_extracted <- extract_tagged_value(papers_id, "M3", "^Datenbank:\\s*")
 papers_id$doc_type_extracted <- extract_tagged_value(papers_id, "M2", "^Dokumenttyp:\\s*")
@@ -791,11 +1039,51 @@ papers_psyndex <- read_ris_repaired(here::here("papers", paste0("PSYNDEX_", bloc
 papers_psyndex$doi_extracted <- extract_doi_from_m1(papers_psyndex)
 papers_psyndex$doc_type_extracted <- extract_psyndex_doctype(papers_psyndex)
 
-# Web of Science: a folder with several numbered Excel files
-papers_wos <- read_wos_xls_folder(here::here("papers", paste0("WOS_", block, "_", stamp)))
+# Web of Science: a folder with several numbered Excel files. The folder is
+# found by the beginning of its name ("WOS_<block>_"), whatever date it carries;
+# only files with the current date label are read. The script halts unless
+# there is exactly one such folder.
+wos_folder <- list.files(here::here("papers"), pattern = paste0("^WOS_", block, "_"),
+                         full.names = TRUE, include.dirs = TRUE)
+wos_folder <- wos_folder[dir.exists(wos_folder)]
+stopifnot(length(wos_folder) == 1)
+papers_wos <- read_wos_xls_folder(wos_folder, paste0("^WOS_", block, "_", stamp, "_.*\\.xls$"))
 
 # Scopus: one CSV file
 papers_sco <- read_csv(here::here("papers", paste0("SCO_", block, "_", stamp, ".csv")), col_types = all_text)
+
+# IEEE Xplore: one RIS file, read with read_ris_simple(). Kept tags: record type
+# (TY), title (TI), journal or conference (T2, JO), authors (AU), year (PY),
+# volume (VL), issue (IS), first and last page (SP, EP), DOI (DO), abstract (AB).
+# The record type is a code; it is translated into a readable document type
+# (codes not listed here are kept as they are).
+papers_ieee <- read_ris_simple(here::here("papers", paste0("IEEE_", block, "_", stamp, ".ris")),
+                               c("TY", "TI", "T2", "JO", "AU", "PY", "VL", "IS", "SP", "EP", "DO", "AB"))
+ieee_type_labels <- c(CONF = "Conference paper", JOUR = "Journal article", BOOK = "Book", CHAP = "Book chapter")
+papers_ieee$doc_type_label <- papers_ieee$TY
+for (code in names(ieee_type_labels)) {
+  papers_ieee$doc_type_label[papers_ieee$TY == code] <- ieee_type_labels[[code]]
+}
+
+# PubMed: the CSV export (fields) combined with the "Abstract (text)" export
+# (abstracts), see read_pubmed(). PubMed's third export format ("Summary
+# (text)") only repeats the citation line of the CSV and is not needed.
+# Note: neither file states the publication type, so PubMed records have no
+# document type and step 5 (exclusion by document type) cannot remove them.
+pubmed_result <- read_pubmed(
+  here::here("papers", paste0("PUBMED_", block, "_", stamp, "_csv.csv")),
+  here::here("papers", paste0("PUBMED_", block, "_", stamp, "_abstract.txt"))
+)
+papers_pubmed <- pubmed_result$data
+
+# arXiv: the search result as returned by arXiv's search interface (an XML
+# document saved with the ending .txt), see read_arxiv_atom().
+# Note on DOIs: an arXiv record has a DOI here only if the paper has also been
+# published elsewhere. Preprints without one are deliberately left without a
+# DOI, so that a preprint is merged with its published version from another
+# database when both carry the same title (rule 2 of the deduplication).
+arxiv_result <- read_arxiv_atom(here::here("papers", paste0("arxiv_", block, "_", stamp, ".txt")))
+papers_arxiv <- arxiv_result$data
 
 # ---- Step 2: bring all exports into the common layout ------------------------
 
@@ -818,7 +1106,7 @@ ris_end <- c("end_page", "EP")
 # One standardize_export() call per database. The arguments name, in this order,
 # the export's columns for: title, authors, abstract, DOI, sub-database,
 # document type, year, journal, volume, issue, first page, last page (NULL = the
-# export has no such column). bind_rows() stacks the six results.
+# export has no such column). bind_rows() stacks the nine results.
 # The last line applies the cleaning steps (step 3) to the stacked table.
 papers_combined <- bind_rows(
   standardize_export(papers_ebsco, "ebsco", "title", "contributors", "abstract", "doi",
@@ -839,7 +1127,16 @@ papers_combined <- bind_rows(
                       c("Start Page", "Article Number"), "End Page"),
   standardize_export(papers_sco, "scopus", "Title", "Authors", "Abstract", "DOI",
                       NULL, "Document Type",
-                      "Year", "Source title", "Volume", "Issue", c("Page start", "Art. No."), "Page end")
+                      "Year", "Source title", "Volume", "Issue", c("Page start", "Art. No."), "Page end"),
+  standardize_export(papers_ieee, "ieee", "TI", "AU", "AB", "DO",
+                      NULL, "doc_type_label",
+                      "PY", c("T2", "JO"), "VL", "IS", "SP", "EP"),
+  standardize_export(papers_pubmed, "pubmed", "Title", "authors_clean", "abstract", "DOI",
+                      NULL, NULL,
+                      "Publication Year", "Journal/Book", "volume", "issue", "start_page", "end_page"),
+  standardize_export(papers_arxiv, "arxiv", "title", "authors", "abstract", "doi",
+                      NULL, "doc_type",
+                      "year", "journal", NULL, NULL, NULL, NULL)
 ) |> fill_database_fallback() |> clean_placeholder_abstracts() |> clean_text_fields()
 
 # ---- Step 3 (continued): remove records without a title ----------------------
@@ -888,11 +1185,14 @@ papers_dedup$n_sources <- papers_dedup_fields$n_sources
 papers_dedup$doc_type <- papers_dedup_fields$doc_type
 papers_dedup$doi <- papers_dedup_fields$doi
 
-# 4d) Give every paper a fixed identifier, e.g. "B12_24_09_00042" (search block,
+# 4d) Give every paper a fixed identifier, e.g. "B12_13_10_00042" (search block,
 #     export date, running number). It travels to Covidence as the accession
 #     number and links a Covidence export back to papers_final_*.csv.
 #     The numbers stay the same only as long as the input files and the
-#     deduplication rules are unchanged.
+#     deduplication rules are unchanged. Identifiers of different exports are
+#     not comparable: "B12_24_09_00042" and "B12_13_10_00042" are different
+#     papers. Step 7 records, for every paper, the identifier it had in the
+#     earlier export.
 papers_dedup$record_id <- sprintf("%s_%s_%05d", block, stamp, seq_len(nrow(papers_dedup)))
 
 message(sprintf("%d records read, %d after deduplication", nrow(papers_combined), nrow(papers_dedup)))
@@ -983,26 +1283,243 @@ message(sprintf("%d further records without title/abstract removed (%d remain)",
 
 # ---- Step 7: export ----------------------------------------------------------
 
-# 7a) CSV file: the complete version with all columns, written to the project
+# 7a) Link to the earlier export. The export of 24 September (5,131 papers from
+#     six databases) is already in Covidence. Since all databases were exported
+#     again for the present run, the papers are numbered afresh and their
+#     identifiers cannot be compared directly. Each paper is therefore looked up
+#     in the earlier export by content:
+#       1. by DOI: the paper shares a DOI with an earlier paper;
+#       2. otherwise by title: same title (compared as in the deduplication),
+#          unless both papers have a DOI. In that case the DOIs differ (step 1
+#          found no match) and the papers count as different, as in the
+#          deduplication rules.
+#     The identifier of the earlier paper is stored in previous_record_id; it
+#     stays empty for papers that are new. Skipped (all papers count as new) if
+#     the earlier export is not in the project folder.
+previous_export_path <- here::here(paste0("papers_final_", block, "_", stamp_previous, ".csv"))
+papers_final$previous_record_id <- NA_character_
+
+if (file.exists(previous_export_path)) {
+  previous_export <- read_csv(previous_export_path, col_types = all_text)
+
+  # all DOIs of the earlier export in standard form, each with the row it
+  # belongs to
+  previous_doi <- character(0)
+  previous_doi_row <- integer(0)
+  for (i in seq_len(nrow(previous_export))) {
+    dois <- normalize_doi(previous_export$doi[i])
+    previous_doi <- c(previous_doi, dois)
+    previous_doi_row <- c(previous_doi_row, rep(i, length(dois)))
+  }
+
+  # 1. match by DOI
+  final_has_doi <- logical(nrow(papers_final))
+  for (i in seq_len(nrow(papers_final))) {
+    dois <- normalize_doi(papers_final$doi[i])
+    final_has_doi[i] <- length(dois) > 0
+    hit <- match(dois, previous_doi)
+    hit <- hit[!is.na(hit)]
+    if (length(hit) > 0) {
+      papers_final$previous_record_id[i] <- previous_export$record_id[previous_doi_row[hit[1]]]
+    }
+  }
+  n_matched_by_doi <- sum(!is.na(papers_final$previous_record_id))
+
+  # 2. match by title, for papers not matched by DOI
+  previous_has_doi <- !is.na(previous_export$doi) & previous_export$doi != ""
+  title_hit <- match(title_key(papers_final$title), title_key(previous_export$title))
+  hit_has_doi <- previous_has_doi[title_hit]
+  hit_has_doi[is.na(hit_has_doi)] <- FALSE
+  by_title <- is.na(papers_final$previous_record_id) & !is.na(title_hit) & !(final_has_doi & hit_has_doi)
+  papers_final$previous_record_id[by_title] <- previous_export$record_id[title_hit[by_title]]
+
+  message(sprintf("%d of %d papers were already in the export of %s (%d matched by DOI, %d by title); %d are new",
+                   sum(!is.na(papers_final$previous_record_id)), nrow(papers_final), stamp_previous,
+                   n_matched_by_doi, sum(by_title), sum(is.na(papers_final$previous_record_id))))
+}
+
+# 7b) CSV file: the complete version with all columns, written to the project
 #     folder as "papers_final_<block>_<date>.csv".
 #       source     all databases in which the paper was found
 #       n_sources  the number of those databases
 #       doc_type   all document types reported for it
 #       doi        clickable DOI link(s)
 #       n_duplicates  number of original records merged into this one
+#       previous_record_id  identifier of the same paper in the earlier export
 papers_final_path <- here::here(paste0("papers_final_", block, "_", stamp, ".csv"))
 papers_final |>
   select(record_id, title, authors, year, journal, volume, issue, start_page, end_page,
-         abstract, doi, doc_type, source, n_sources, database, n_duplicates) |>
+         abstract, doi, doc_type, source, n_sources, database, n_duplicates, previous_record_id) |>
   write_csv(papers_final_path, na = "")
 message(sprintf("Written: %s (%d records)", papers_final_path, nrow(papers_final)))
 
-# 7b) RIS file: the same records for import into Covidence (see
+# 7c) RIS file: the same records for import into Covidence (see
 #     write_ris_covidence() above). The CSV remains the complete version;
 #     record_id links the two.
 papers_final_ris_path <- here::here(paste0("papers_final_", block, "_", stamp, ".ris"))
 write_ris_covidence(papers_final, papers_final_ris_path)
 message(sprintf("Written: %s (%d records)", papers_final_ris_path, nrow(papers_final)))
+
+# 7d) RIS file with the additions only: the papers that were not in the earlier
+#     export (previous_record_id is empty). This is the file to import into
+#     Covidence on top of what is already there.
+papers_additions <- papers_final |> filter(is.na(previous_record_id))
+if (file.exists(previous_export_path) && nrow(papers_additions) > 0) {
+  papers_additions_ris_path <- here::here(paste0("papers_final_", block, "_", stamp, "_additions.ris"))
+  write_ris_covidence(papers_additions, papers_additions_ris_path)
+  message(sprintf("Written: %s (%d records not in the export of %s)",
+                   papers_additions_ris_path, nrow(papers_additions), stamp_previous))
+}
+```
+
+## Benchmark: does the search find papers known to be relevant?
+
+A good search should return the papers one already knows to be relevant. The
+file `Benchmark_Dis_Mig_review.csv` (an export from the reference manager
+Zotero) lists such papers. This section looks up each of them in the result of
+this run and reports one of three outcomes:
+
+-   **in final list**: the paper is in `papers_final`, i.e. it will be screened.
+-   **found, but removed**: a database returned the paper, but the pipeline
+    removed it in step 5 (excluded document type) or step 6 (no abstract).
+-   **not found by the search**: no database export contains the paper. This is
+    a gap of the search itself (search terms or database coverage), not of this
+    script.
+
+The share of benchmark papers in the final list is a rough measure of how
+complete the search is. Like the other check sections, this one does not change
+the result.
+
+```{r}
+benchmark_path <- here::here("Benchmark_Dis_Mig_review.csv")
+
+if (!file.exists(benchmark_path)) {
+  message("Benchmark file not found; benchmark check skipped")
+} else {
+  # Read the benchmark list. Used columns: Title, DOI, "Publication Year",
+  # Author. Titles are cleaned like the titles of the exports.
+  benchmark <- read_csv(benchmark_path, col_types = all_text)
+
+  # Stop with an explanation if the expected columns are missing. This happens
+  # when the file has been opened and saved in Excel: with German settings,
+  # Excel then packs each line into a single cell, and R finds one column only.
+  # Remedy: export the list from Zotero again, or remove lines in a text editor
+  # instead of Excel.
+  missing_columns <- setdiff(c("Title", "DOI", "Publication Year"), names(benchmark))
+  if (length(missing_columns) > 0) {
+    stop("The benchmark file lacks the column(s) ", paste(missing_columns, collapse = ", "),
+         ". Was it saved in Excel? Export it from Zotero again or edit it in a text editor.")
+  }
+
+  benchmark$Title <- str_squish(decode_html_entities(benchmark$Title))
+
+  # What the benchmark papers are compared with: all papers after
+  # deduplication (papers_dedup), which includes those removed in steps 5 and
+  # 6, so that "removed" can be told apart from "never found".
+  #  * all DOIs of papers_dedup in standard form, each with its row number
+  dedup_doi <- character(0)
+  dedup_doi_row <- integer(0)
+  for (i in seq_len(nrow(papers_dedup))) {
+    dois <- normalize_doi(papers_dedup$doi[i])
+    dedup_doi <- c(dedup_doi, dois)
+    dedup_doi_row <- c(dedup_doi_row, rep(i, length(dois)))
+  }
+  #  * the comparison keys of all original titles (before merging), because the
+  #    merged record keeps only the longest title of its cluster. The cluster
+  #    number of an original record is the row number of its paper in
+  #    papers_dedup.
+  combined_keys <- title_key(papers_combined$title)
+  dedup_keys <- title_key(papers_dedup$title)
+
+  n_benchmark <- nrow(benchmark)
+  matched_row <- rep(NA_integer_, n_benchmark)
+  matched_by <- rep(NA_character_, n_benchmark)
+
+  for (i in seq_len(n_benchmark)) {
+    key_i <- title_key(benchmark$Title[i])
+
+    # 1. same DOI
+    hit <- match(normalize_doi(benchmark$DOI[i]), dedup_doi)
+    hit <- hit[!is.na(hit)]
+    if (length(hit) > 0) {
+      matched_row[i] <- dedup_doi_row[hit[1]]
+      matched_by[i] <- "DOI"
+      next
+    }
+
+    # a benchmark entry without a title can only be matched by DOI
+    if (is.na(key_i) || key_i == "") next
+
+    # 2. same title (compared as in the deduplication)
+    hit <- match(key_i, combined_keys)
+    if (!is.na(hit)) {
+      matched_row[i] <- papers_dedup_matches[hit]
+      matched_by[i] <- "title"
+      next
+    }
+
+    # 3. nearly the same title: one title contains the other (e.g. a missing
+    #    subtitle), or the two are at least 85 % similar. Such matches are
+    #    marked so that they can be confirmed by hand.
+    #    Only titles of at least 20 characters are tested for containment, so
+    #    that a short title such as "Introduction" cannot match by accident.
+    contains <- rep(FALSE, length(dedup_keys))
+    if (nchar(key_i) >= 20) {
+      long_enough <- which(nchar(dedup_keys) >= 20)
+      contains[long_enough] <- str_detect(dedup_keys[long_enough], fixed(key_i)) |
+        str_detect(key_i, fixed(dedup_keys[long_enough]))
+    }
+    similarity <- stringdist::stringsim(key_i, dedup_keys, method = "osa")
+    if (any(contains)) {
+      matched_row[i] <- which(contains)[1]
+      matched_by[i] <- "similar title (check by hand)"
+    } else if (max(similarity, na.rm = TRUE) >= 0.85) {
+      matched_row[i] <- which.max(similarity)
+      matched_by[i] <- "similar title (check by hand)"
+    }
+  }
+
+  # Outcome per benchmark paper
+  found <- !is.na(matched_row)
+  in_final <- found & papers_dedup$record_id[matched_row] %in% papers_final$record_id
+  removed_doc_type <- found & !in_final & papers_dedup$exclude_doc_type[matched_row]
+
+  status <- rep("not found by the search", n_benchmark)
+  status[in_final] <- "in final list"
+  status[found & !in_final] <- "found, but removed: no abstract"
+  status[removed_doc_type] <- "found, but removed: excluded document type"
+
+  # Result table: one row per benchmark paper, with the matching paper of this
+  # run (identifier, databases, title) where there is one
+  benchmark_result <- tibble(
+    status = status,
+    matched_by = matched_by,
+    year = benchmark[["Publication Year"]],
+    title = benchmark$Title,
+    doi = benchmark$DOI,
+    record_id = papers_dedup$record_id[matched_row],
+    source = papers_dedup$source[matched_row],
+    matched_title = papers_dedup$title[matched_row]
+  ) |>
+    arrange(status, year)
+  print(benchmark_result, n = Inf)
+
+  # Summary: number and share of benchmark papers per outcome
+  benchmark_summary <- benchmark_result |>
+    count(status) |>
+    mutate(pct = round(100 * n / sum(n), 1))
+  print(benchmark_summary)
+
+  message(sprintf("Benchmark: %d of %d papers (%.1f%%) are in the final list; %d were not found by the search",
+                   sum(in_final), n_benchmark, 100 * mean(in_final), sum(!found)))
+
+  # The benchmark papers the search did not find, for a closer look at why
+  # (e.g. which search terms would have been needed)
+  benchmark_not_found <- benchmark_result |>
+    filter(status == "not found by the search") |>
+    select(year, title, doi)
+  benchmark_not_found
+}
 ```
 
 ## Check: does the deduplication lose abstracts?
@@ -1392,6 +1909,15 @@ check("read_fis_csv: header with a leading empty line", {
   identical(names(fis_b), c("FIS_ACN", "TIT")) && nrow(fis_b) == 1
 })
 
+# The legend that FIS appends to the export must not be read as records
+fis_tmp_c <- tempfile(fileext = ".csv")
+writeLines(c("\"FIS_ACN\";\"TIT\";\"AUT\"", "\"1\";\"Titel A\";\"Autor A\"", "\"2\";\"Titel B\";\"\"",
+             "", "Codetabelle der Feldbezeichner", "AUT     Autor(en)"), fis_tmp_c)
+check("read_fis_csv: legend lines at the end of the file are not read as records", {
+  fis_c <- suppressMessages(suppressWarnings(read_fis_csv(fis_tmp_c)))
+  nrow(fis_c) == 2 && identical(fis_c$TIT, c("Titel A", "Titel B"))
+})
+
 # Guards against the doubled TY line (PSYNDEX): a test file with two records,
 # the second of which has two TY lines. Both records must be read.
 ris_tmp <- tempfile(fileext = ".ris")
@@ -1421,6 +1947,76 @@ check("normalize_doi: a semicolon inside a DOI does not cut it short; stray spac
 check("title_key: accents, punctuation, upper/lower case, spacing",
       identical(title_key(c("Exporting Exile on TV Martí.", "exporting  exile on TV Marti")),
                 rep("exporting exile on tv marti", 2)))
+
+# The three readers added for IEEE, PubMed and arXiv, each tried on a small
+# made-up file with a known correct result.
+
+# RIS reader: two records; the first has two authors and an empty IS line
+ris_simple_tmp <- tempfile(fileext = ".ris")
+writeLines(c("TY  - JOUR", "TI  - First title", "AU  - A. One", "AU  - B. Two", "IS  - ", "DO  - 10.1/x", "ER  - ", "",
+             "TY  - CONF", "TI  - Second title", "AU  - C. Three", "ER  - "), ris_simple_tmp)
+check("read_ris_simple: one row per record, repeated tags joined, empty values skipped", {
+  rs <- read_ris_simple(ris_simple_tmp, c("TY", "TI", "AU", "IS", "DO"))
+  nrow(rs) == 2 && identical(rs$TI, c("First title", "Second title")) &&
+    identical(rs$AU, c("A. One; B. Two", "C. Three")) && all(is.na(rs$IS)) &&
+    identical(rs$DO, c("10.1/x", NA)) && identical(rs$TY, c("JOUR", "CONF"))
+})
+
+# PubMed reader: two records. The first has all kinds of paragraphs around its
+# abstract; the second has neither authors nor an abstract.
+pubmed_csv_tmp <- tempfile(fileext = ".csv")
+pubmed_txt_tmp <- tempfile(fileext = ".txt")
+writeLines(c(
+  "PMID,Title,Authors,Citation,First Author,Journal/Book,Publication Year,Create Date,PMCID,NIHMS ID,DOI",
+  "\"111\",\"First test title\",\"Doe J, Roe A.\",\"Test J. 2020 Jan;5(2):10-9. doi: 10.1/x.\",\"Doe J\",\"Test J\",\"2020\",\"2020/01/01\",\"\",\"\",\"10.1/x\"",
+  "\"222\",\"Second test title\",\"\",\"Other J. 1999;7:33.\",\"\",\"Other J\",\"1999\",\"1999/01/01\",\"\",\"\",\"\""
+), pubmed_csv_tmp)
+writeLines(c(
+  "1. Test J. 2020 Jan;5(2):10-9. doi: 10.1/x.", "",
+  "First test title.", "",
+  "Doe J(1), Roe A(2).", "",
+  "Author information:", "(1)Somewhere.", "(2)Elsewhere.", "",
+  "Comment in", "    Test J. 2020 Feb;5(3):1.", "",
+  "BACKGROUND: This is the abstract of the first test record,", "spread over two lines.", "",
+  "Copyright 2020 Somebody.", "",
+  "DOI: 10.1/x", "PMID: 111 [Indexed for MEDLINE]", "",
+  "Conflict of interest statement: The authors declare no conflict of interest.", "", "",
+  "2. Other J. 1999;7:33.", "",
+  "Second test title.", "",
+  "[No authors listed]", "",
+  "PMID: 222"
+), pubmed_txt_tmp)
+check("read_pubmed: abstract found by elimination, fields taken from the CSV and the citation", {
+  pm <- read_pubmed(pubmed_csv_tmp, pubmed_txt_tmp)
+  pm$n_abstract_file == 2 && nrow(pm$data) == 2 &&
+    identical(pm$data$abstract, c("BACKGROUND: This is the abstract of the first test record, spread over two lines.", NA)) &&
+    identical(pm$data$authors_clean, c("Doe J; Roe A", NA)) &&
+    identical(pm$data$volume, c("5", "7")) && identical(pm$data$issue, c("2", NA)) &&
+    identical(pm$data$start_page, c("10", "33")) && identical(pm$data$end_page, c("19", NA))
+})
+
+# arXiv reader: a feed with two entries, one of them with a DOI and a journal
+arxiv_tmp <- tempfile(fileext = ".txt")
+writeLines(c(
+  "<?xml version='1.0' encoding='UTF-8'?>",
+  "<feed xmlns:opensearch=\"http://a9.com/-/spec/opensearch/1.1/\" xmlns:arxiv=\"http://arxiv.org/schemas/atom\" xmlns=\"http://www.w3.org/2005/Atom\">",
+  "<opensearch:totalResults>2</opensearch:totalResults>",
+  "<entry><id>http://arxiv.org/abs/2401.00001v2</id><title>First", " preprint</title><summary>Abstract one.</summary>",
+  "<published>2024-01-01T00:00:00Z</published><author><name>Ann One</name></author><author><name>Bob Two</name></author></entry>",
+  "<entry><id>http://arxiv.org/abs/1901.00002v1</id><title>Second preprint</title><summary>Abstract two.</summary>",
+  "<published>2019-01-01T00:00:00Z</published><author><name>Cy Three</name></author>",
+  "<arxiv:doi>10.1/y</arxiv:doi><arxiv:journal_ref>Some Journal 5 (2019)</arxiv:journal_ref></entry>",
+  "</feed>"
+), arxiv_tmp)
+check("read_arxiv_atom: one row per entry, authors joined, DOI and journal only where given", {
+  ax <- read_arxiv_atom(arxiv_tmp)
+  ax$total_results == 2 && nrow(ax$data) == 2 &&
+    identical(ax$data$arxiv_id, c("2401.00001", "1901.00002")) &&
+    identical(str_squish(ax$data$title), c("First preprint", "Second preprint")) &&
+    identical(ax$data$authors, c("Ann One; Bob Two", "Cy Three")) &&
+    identical(ax$data$doi, c(NA, "10.1/y")) && identical(ax$data$year, c("2024", "2019")) &&
+    identical(ax$data$journal, c("arXiv:2401.00001", "Some Journal 5 (2019)"))
+})
 
 # dedup_title_doi() on a made-up table of 15 records that triggers every rule
 # once. The comment after each line says which records (by position) it covers.
@@ -1462,13 +2058,69 @@ check("dedup_title_doi: total number of clusters in the test table", length(uniq
 
 # Number of records read per database
 source_sizes <- c(ebsco = nrow(papers_ebsco), fis = nrow(papers_fis), id_tecfinder = nrow(papers_id),
-                  psyndex = nrow(papers_psyndex), wos = nrow(papers_wos), scopus = nrow(papers_sco))
+                  psyndex = nrow(papers_psyndex), wos = nrow(papers_wos), scopus = nrow(papers_sco),
+                  ieee = nrow(papers_ieee), pubmed = nrow(papers_pubmed), arxiv = nrow(papers_arxiv))
 
 check("Every database delivers records", all(source_sizes > 0), paste(names(source_sizes), source_sizes, collapse = ", "))
 
 check("No database loses more than 1% of its records when standardising (missing titles)",
       all(as.numeric(table(papers_combined$source)[names(source_sizes)]) >= 0.99 * source_sizes),
       sprintf("%d read, %d in papers_combined", sum(source_sizes), nrow(papers_combined)))
+
+# -- IEEE: compare the table with the raw file. Every record in a RIS file has
+# exactly one TY line, one TI line (title) and, here, one DO line (DOI) and one
+# AB line (abstract); counting those lines gives the numbers to expect.
+ieee_raw <- readLines(here::here("papers", paste0("IEEE_", block, "_", stamp, ".ris")), encoding = "UTF-8", warn = FALSE)
+check("IEEE: one row per record of the file",
+      nrow(papers_ieee) == sum(str_starts(ieee_raw, "TY  - ")),
+      sprintf("%d rows, %d TY lines", nrow(papers_ieee), sum(str_starts(ieee_raw, "TY  - "))))
+check("IEEE: as many titles, DOIs and abstracts as the file has TI, DO and AB lines",
+      sum(!is.na(papers_ieee$TI)) == sum(str_detect(ieee_raw, "^TI  - \\S")) &&
+        sum(!is.na(papers_ieee$DO)) == sum(str_detect(ieee_raw, "^DO  - \\S")) &&
+        sum(!is.na(papers_ieee$AB)) == sum(str_detect(ieee_raw, "^AB  - \\S")),
+      sprintf("%d titles, %d DOIs, %d abstracts", sum(!is.na(papers_ieee$TI)), sum(!is.na(papers_ieee$DO)), sum(!is.na(papers_ieee$AB))))
+check("IEEE: every record has a title, authors and a year",
+      !any(is.na(papers_ieee$TI) | is.na(papers_ieee$AU) | is.na(papers_ieee$PY)))
+
+# -- PubMed: the two files must describe the same records, and the abstracts
+# must really be abstracts
+check("PubMed: the abstract file contains as many records as the CSV",
+      pubmed_result$n_abstract_file == nrow(papers_pubmed),
+      sprintf("%d in the abstract file, %d in the CSV", pubmed_result$n_abstract_file, nrow(papers_pubmed)))
+check("PubMed: every PMID occurs once and every record has a title",
+      !any(duplicated(papers_pubmed$PMID)) && !any(is.na(papers_pubmed$PMID) | is.na(papers_pubmed$Title)))
+check("PubMed: an abstract was found for at least 95% of the records",
+      mean(!is.na(papers_pubmed$abstract)) >= 0.95,
+      sprintf("%.1f%% (%d of %d)", 100 * mean(!is.na(papers_pubmed$abstract)),
+              sum(!is.na(papers_pubmed$abstract)), nrow(papers_pubmed)))
+# If the elimination picked the wrong paragraph, the "abstract" would be the
+# title, the author list or one of the labelled paragraphs
+pubmed_wrong_abstract <- papers_pubmed |>
+  filter(!is.na(abstract)) |>
+  filter(title_key(abstract) == title_key(Title) |
+           title_key(str_remove_all(abstract, "\\(\\d+\\)")) == title_key(coalesce(Authors, "")) |
+           str_detect(abstract, pubmed_skip_pattern))
+check("PubMed: no abstract is in fact the title, the author list or a labelled paragraph",
+      nrow(pubmed_wrong_abstract) == 0, sprintf("%d records -> pubmed_wrong_abstract", nrow(pubmed_wrong_abstract)))
+pubmed_short_abstracts <- papers_pubmed |>
+  filter(!is.na(abstract), nchar(abstract) < 200) |>
+  select(PMID, Title, abstract)
+check("PubMed: no abstract shorter than 200 characters (review by hand)",
+      nrow(pubmed_short_abstracts) == 0,
+      sprintf("%d records -> pubmed_short_abstracts", nrow(pubmed_short_abstracts)), level = "NOTE")
+check("PubMed: volume could be read from the citation for at least 85% of the records",
+      mean(!is.na(papers_pubmed$volume)) >= 0.85, sprintf("%.1f%%", 100 * mean(!is.na(papers_pubmed$volume))),
+      level = "NOTE")
+
+# -- arXiv: the file itself states how many hits the search had
+check("arXiv: as many records read as the file reports hits (nothing cut off)",
+      nrow(papers_arxiv) == arxiv_result$total_results,
+      sprintf("%d read, %d reported", nrow(papers_arxiv), arxiv_result$total_results))
+check("arXiv: every record has an identifier, title, abstract, authors and year; identifiers are unique",
+      !any(duplicated(papers_arxiv$arxiv_id)) &&
+        !any(is.na(papers_arxiv$arxiv_id) | papers_arxiv$arxiv_id == "" |
+               is.na(papers_arxiv$title) | is.na(papers_arxiv$abstract) |
+               papers_arxiv$authors == "" | !str_detect(papers_arxiv$year, "^\\d{4}$")))
 
 check("papers_combined has exactly the expected columns",
       identical(names(papers_combined), c("source", "title", "authors", "abstract", "doi", "database", "doc_type",
@@ -1696,10 +2348,61 @@ check("papers_final: title and abstract present for every record",
 check("papers_final is a subset of papers_dedup",
       nrow(papers_final) <= nrow(papers_dedup) && all(papers_final$title %in% papers_dedup$title))
 
+# Benchmark check (only if the benchmark file was present)
+if (exists("benchmark_result")) {
+  check("Benchmark: every benchmark paper has exactly one outcome",
+        nrow(benchmark_result) == nrow(benchmark) && sum(benchmark_summary$n) == nrow(benchmark))
+  check("Benchmark: papers reported as 'in final list' are in papers_final, all others are not",
+        all((benchmark_result$record_id %in% papers_final$record_id) == (benchmark_result$status == "in final list")))
+  check("Benchmark: no match rests on a merely similar title (check by hand)",
+        !any(benchmark_result$matched_by == "similar title (check by hand)", na.rm = TRUE),
+        sprintf("%d matches -> benchmark_result", sum(benchmark_result$matched_by == "similar title (check by hand)", na.rm = TRUE)),
+        level = "NOTE")
+  check("Benchmark: at least 80% of the benchmark papers are in the final list",
+        mean(benchmark_result$status == "in final list") >= 0.80,
+        sprintf("%.1f%% (%d of %d)", 100 * mean(benchmark_result$status == "in final list"),
+                sum(benchmark_result$status == "in final list"), nrow(benchmark_result)),
+        level = "NOTE")
+}
+
 # RIS export for Covidence: the file that was written is read back in as plain
 # lines and compared with papers_final. ris_tags holds the first six characters
 # of every line, i.e. the tag including the separator ("TY  - ").
 check("record_id is unique", !any(duplicated(papers_dedup$record_id)))
+
+# Link to the earlier export (step 7a). Skipped if the earlier export is not in
+# the project folder.
+if (file.exists(previous_export_path)) {
+  check("previous_record_id: every value is an identifier of the earlier export",
+        all(papers_final$previous_record_id[!is.na(papers_final$previous_record_id)] %in% previous_export$record_id))
+
+  # A paper matched to an earlier one must share its DOI or its title
+  linked <- papers_final |>
+    filter(!is.na(previous_record_id)) |>
+    mutate(previous_title = previous_export$title[match(previous_record_id, previous_export$record_id)],
+           previous_doi = previous_export$doi[match(previous_record_id, previous_export$record_id)])
+  linked_ok <- logical(nrow(linked))
+  for (i in seq_len(nrow(linked))) {
+    shares_doi <- length(intersect(normalize_doi(linked$doi[i]), normalize_doi(linked$previous_doi[i]))) > 0
+    linked_ok[i] <- shares_doi || title_key(linked$title[i]) == title_key(linked$previous_title[i])
+  }
+  check("previous_record_id: linked papers share a DOI or the title", all(linked_ok),
+        sprintf("%d of %d do not", sum(!linked_ok), length(linked_ok)))
+
+  check("Additions and already exported papers together make up papers_final",
+        nrow(papers_additions) + sum(!is.na(papers_final$previous_record_id)) == nrow(papers_final))
+
+  # Papers of the earlier export that the present result no longer contains
+  # (no longer returned by a database, changed there, or merged differently).
+  # They remain in Covidence; listed here for information.
+  previous_not_found <- previous_export |>
+    filter(!(record_id %in% papers_final$previous_record_id)) |>
+    select(record_id, title, doi, source)
+  check("Every paper of the earlier export is found again in the present result (for information)",
+        nrow(previous_not_found) == 0,
+        sprintf("%d of %d not found -> previous_not_found", nrow(previous_not_found), nrow(previous_export)),
+        level = "NOTE")
+}
 
 ris_lines <- readLines(papers_final_ris_path, encoding = "UTF-8", warn = FALSE)
 ris_lines <- str_remove(ris_lines, "\r$")
