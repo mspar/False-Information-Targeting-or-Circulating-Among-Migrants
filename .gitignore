@@ -6,3 +6,21 @@ papers_alt
 papers_final_B12_24_09.csv
 sharleen exports
 sharleen_dedup.R
+
+# Embargoed until preprint: corpus, screening data, and search/screening
+# methodology that would let someone reproduce or AI-screen the corpus
+# ahead of our own manual review.
+papers/
+papers_final_B12_13_10.csv
+papers_final_B12_13_10.ris
+papers_final_B12_13_10_additions.ris
+Review_Screening.xlsx
+Review_Screening_2.xlsx
+Review_Screening_3.xlsx
+interrater_agreement_by_id.csv
+other_prereg_files/Excel_IRR_Manual/Review_Screening_1_200.xlsx
+other_prereg_files/Excel_IRR_Manual/Review_Screening_201_400.xlsx
+other_prereg_files/Excel_IRR_Manual/Review_Screening_401_500.xlsx
+other_prereg_files/Codebook Review Englisch.docx
+other_prereg_files/Search Strategy.xlsx
+Benchmark_Dis_Mig_review.csv
